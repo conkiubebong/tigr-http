@@ -160,6 +160,7 @@ class ServerConn:
         return rest
 
     def is_closed(self) -> bool:
+        """True when the connection has ended."""
         return self.phase == PH_CLOSED
 
     def poll(self) -> Event:
@@ -407,6 +408,7 @@ class ServerConn:
         return self.phase != PH_STREAMING
 
     def respond_stream_data(self, data: list[int]) -> list[int]:
+        """A piece of a streamed answer (chunked, or the rest of the declared length); returns the bytes to write."""
         if self.phase != PH_STREAMING:
             return []
         if self.framing.kind == FRAME_CHUNKED:
@@ -427,6 +429,7 @@ class ServerConn:
         return out
 
     def respond_stream_end(self, trailers: Headers) -> list[int]:
+        """End a streamed answer (the last chunk and trailers; a short fixed-length body closes the connection); returns the bytes to write."""
         if self.phase == PH_STREAMING and self.framing.kind == FRAME_LENGTH:
             # the body ended short of its declared length: the peer cannot tell, so the connection must go
             self.close_after = True
@@ -473,6 +476,7 @@ class ClientConn:
         self.reusable_flag = True
 
     def receive(self, data: list[int]) -> None:
+        """Hand over bytes read from the peer."""
         if self.pos >= len(self.buf):
             self.buf = data[0:len(data)]
             self.pos = 0
@@ -484,6 +488,7 @@ class ClientConn:
         append_bytes(self.buf, data)
 
     def receive_eof(self) -> None:
+        """The peer closed its sending side."""
         self.eof = True
 
     def reusable(self) -> bool:
@@ -493,6 +498,7 @@ class ClientConn:
         return self.phase == PH_RESPOND and self.reusable_flag and self.keep_alive and not self.eof and self.pos >= len(self.buf)
 
     def is_closed(self) -> bool:
+        """True when the connection has ended."""
         return self.phase == PH_CLOSED
 
     def send_request(self, req: Request) -> list[int]:
@@ -523,11 +529,13 @@ class ClientConn:
         return serialize_request_head(req, length, False)
 
     def send_request_data(self, data: list[int]) -> list[int]:
+        """A chunk of a request body started with ``send_request_head``; returns the bytes to write."""
         if not self.sending_chunked:
             return []
         return encode_chunk(data)
 
     def send_request_end(self, trailers: Headers) -> list[int]:
+        """End a chunked request body (with optional trailers); returns the bytes to write."""
         if not self.sending_chunked:
             return []
         self.sending_chunked = False
@@ -540,6 +548,7 @@ class ClientConn:
         self.framing = Framing()
 
     def poll(self) -> Event:
+        """Advance by one step and report it (HEAD, DATA, END, INFO, ERROR, NEED_DATA...)."""
         if self.phase == PH_HEAD:
             return self._poll_head()
         if self.phase == PH_BODY:
@@ -591,6 +600,7 @@ class ClientConn:
         return ev
 
     def take_buffered(self) -> list[int]:
+        """Unconsumed bytes, for the next protocol after an upgrade."""
         rest: list[int] = self.buf[self.pos:]
         self.buf = []
         self.pos = 0

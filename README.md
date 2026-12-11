@@ -1,35 +1,107 @@
 # tigr-http
 
-HTTP/1.1 for Tigr: a sans-IO protocol core (request and response parsing and serialization, chunked transfer encoding, keep-alive, pipelining, limits, header canonicalization) with byte bodies, a pull-style and a `Handler`-style server API, routing and middleware, a small client, and thin socket adapters.
+HTTP/1.1 for Tigr. A sans-IO protocol core (parsing and serialization, chunked encoding, keep-alive, pipelining, limits, smuggling defences) with byte bodies; **streaming of large bodies in both directions**; **multipart/form-data** reading and writing; **ranges and conditional requests** (Go `http.ServeContent`); a **server and a client over tigr-net** (many connections in one loop, limits, timeouts, graceful shutdown, a replaceable transport for TLS); static files; gzip; cookies; routing with path parameters; and the older handler API.
 
-Install with `daomai install tigr-http`. Import `tigr_http` (package) or one of its submodules. No external Tigr packages; the socket helpers use the built-in `net` module.
+Install with `daomai install tigr-http`. Import `tigr_http` (package) or a submodule. The core needs nothing else; the socket, file, gzip and cookie layers need the modules listed under [Install](#install).
 
 ## Capabilities
 
 | Task | Public API | Source |
 | --- | --- | --- |
-| Parse a request or response head, find body framing | `parse_request_head`, `parse_response_head`, `request_framing`, `response_framing`, `ChunkDecoder` | `tigr_http/parser.tg` |
-| Parse one whole message from a byte buffer | `parse_request_bytes`, `parse_response_bytes` | `tigr_http/oneshot.tg` |
-| Serialize heads, chunks, whole messages | `serialize_request_head`, `serialize_response_head`, `encode_chunk`, `encode_last_chunk`, `encode_chunked_body`, `request_to_bytes`, `response_to_bytes` | `tigr_http/serialize.tg` |
+| Parse a request or response head, find body framing | `parse_request_head`, `parse_response_head`, `request_framing`, `response_framing`, `ChunkDecoder` | `parser.tg` |
+| Parse one whole message from a byte buffer | `parse_request_bytes`, `parse_response_bytes` | `oneshot.tg` |
+| Serialize heads, chunks, whole messages | `serialize_request_head`, `serialize_response_head`, `encode_chunk`, `encode_last_chunk`, `request_to_bytes`, `response_to_bytes` | `serialize.tg` |
 | Hold messages and headers | `Request`, `Response`, `Headers`, `Limits`, `canonical_key`, `reason_phrase` | `message.tg`, `headers.tg` |
-| Drive one server or client connection without I/O | `ServerConn`, `ClientConn`, `Event` | `tigr_http/conn.tg` |
-| Serve requests (pull loop, any target) | `PullSession` | `tigr_http/pull.tg` |
-| Serve requests (handler objects) | `Handler`, `Mux`, `Middleware`, `SetHeader`, `MaxBody`, `Session` | `tigr_http/server.tg` |
-| Route by method and path pattern | `Router.add`, `Router.mount`, `Router.resolve` | `tigr_http/router.tg` |
-| Make requests | `ClientSession`, `split_url`, `fetch`, `post`, `exchange_socket` | `client.tg`, `stream.tg` |
-| Run a connection over a socket or buffer | `socket_read`, `socket_write`, `socket_accept`, `Stream`, `BufferStream`, `NetStream`, `serve_stream`, `serve_listener` | `stream.tg`, `streams.tg` |
-| `str` API of v0.1.x | `parse_request`, `parse_response`, `build_request`, `serialize_response`, `HttpRequest`, `HttpResponse`, `request_once`, `serve_once`, `serve_routed_n` | `wire.tg`, `transport.tg` |
-| Compose JSON response bodies | `json_string`, `json_array`, `json_object` | `tigr_http/json.tg` |
+| Drive one connection without I/O | `ServerConn`, `ClientConn`, `Event` (`respond_length_head`, `respond_stream_data`, `respond_stream_head` for streamed answers) | `conn.tg` |
+| Serve requests with a pull loop (any target) | `PullSession` | `pull.tg` |
+| **Serve many connections over sockets** | `http_listen`, `HttpServer.poll`, `respond`, `respond_stream`, `send`, `finish`, `reject`, `shutdown`, `detach`, `ServerConfig`, `ServerEvent` (`SE_*`) | `netserver.tg` |
+| **Stream a large request body to a sink, a large response from a source** | `ServerConfig.stream_over`, events `SE_HEAD` / `SE_DATA` / `SE_END`, `respond_stream(id, resp, length)` + `send` + `finish`, `can_send`, `ClientStream.send_data` / `read_data` | `netserver.tg`, `netclient.tg` |
+| **Multipart form data** | `MultipartParser` (events `MP_PART`, `MP_DATA`, `MP_PART_END`, `MP_DONE`), `parse_form`, `boundary_of`, `MultipartWriter`, `valid_boundary` | `multipart.tg` |
+| **Ranges, ETag, If-* preconditions, 304, 206, 416, multipart/byteranges** | `plan_content`, `ContentInfo`, `ServePlan`, `BodyCursor`, `parse_range`, `etag_for`, `make_boundary` | `serve.tg` |
+| **Static files** (Windows / Linux adapters over tigr-fs) | `serve_file`, `serve_static`, `pump_files`, `clean_url_path` | `static_windows.tg`, `static_linux.tg`, `mimetypes.tg` |
+| **gzip responses and request bodies** (tigr-compression) | `compress_response`, `GzipStream`, `start_gzip_stream`, `gunzip_request`, `accepts_encoding`, `encoding_quality` | `gzip.tg`, `negotiate.tg` |
+| **Cookies** (tigr-cookie) | `request_cookies`, `request_cookie`, `set_cookie`, `delete_cookie`, `jar_apply`, `jar_store` | `cookies.tg` |
+| **A replaceable transport (TLS hook)** | `ServerConfig.layered`, `take_cipher_in`, `feed_plain`, `take_plain_out`, `queue_cipher_out`, events `SE_CIPHER` / `SE_PLAIN` | `netserver.tg` |
+| Media type parameters, HTTP dates | `parse_media_type`, `format_http_date`, `parse_http_date` | `params.tg`, `httpdate.tg` |
+| Route by method and path pattern (`/users/{id}`, `/files/{*rest}`) | `Router.add`, `Router.mount`, `Router.resolve` | `router.tg` |
+| Handlers and middleware (class hierarchies; windows-x64 and the interpreter) | `Handler`, `Mux`, `Middleware`, `SetHeader`, `MaxBody`, `Session` | `server.tg` |
+| Make requests (collect small answers) | `http_get`, `http_post`, `ClientSession`, `split_url`, `fetch`, `post` | `netclient.tg`, `client.tg`, `stream.tg` |
+| `str` API of v0.1.x | `parse_request`, `parse_response`, `build_request`, `serialize_response`, `request_once`, `serve_once` | `wire.tg`, `transport.tg` |
 
 ## Install
 
 ```sh
-daomai install tigr-http
+daomai install tigr-http                 # the core (nothing else is needed)
+daomai install tigr-net                  # netserver, netclient
+daomai install tigr-fs-0.1.1             # static files (Windows also: tigr-win32-0.1.0)
+daomai install tigr-bytesutil-0.1.5      # gzip needs these five
+daomai install tigr-base64-0.1.5
+daomai install tigr-deflate-0.2.0
+daomai install tigr-compression-0.2.0
+daomai install tigr-checksums-0.2.0
+daomai install tigr-url-0.2.0            # cookies need these two
+daomai install tigr-cookie-0.1.0
 ```
+
+`daomai install` does not install dependencies (compiler gap 7): install what the submodules you import need. On Linux put the one-line file of tigr-net next to the program, `tigr_net_sys.tg`: `from tigr_net.linux.sys import *`.
+
+**Read this before running a server for a long time.** The native runtime never frees the values of a type that the ownership checker marked shared, and one finding in any imported module is enough to mark `list[int]` shared for the whole program (see [Memory](#memory-the-strict-checker-and-the-runtime)). `tigr-net` 0.2.1 has such findings: a server built against it grows by 8 bytes per byte transferred. A corrected copy is in the coordination repository (`work/ecosystem/tigr-net-strict`, ten small changes in `addr.tg` and `sock.tg`; pass it with `--path`); everything in this module passes `daomai --strict`, so with that copy the server stays at a few MB.
 
 ## Use
 
-Sans-IO server connection: feed bytes in, send bytes out. This runs anywhere, with no socket.
+A server (`tests/net_srv.tg` is a complete one with every feature):
+
+```tigr
+from tigr_http.netserver import ServerConfig, HttpServer, ServerEvent, http_listen, SE_NONE, SE_REQUEST
+from tigr_http.message import text_response
+
+cfg = ServerConfig()
+srv = http_listen("127.0.0.1:8080", cfg)
+while True:
+    ev = srv.poll(100)                 # all I/O happens here; one event per call
+    if ev.kind == SE_REQUEST:          # a whole request, body in ev.request.body
+        srv.respond(ev.conn_id, text_response(200, "hello\n"))
+```
+
+Large uploads (`cfg.stream_over = 65536`: bigger or chunked bodies arrive in pieces, nothing is held):
+
+```tigr
+# SE_HEAD: ev.request without a body, ev.expect_continue. Refuse early with srv.reject(id, 413, "too big"),
+# or accept with srv.send_continue(id). Then SE_DATA pieces (ev.data), then SE_END.
+# Send each piece to a file (tigr-fs append_file), a hash, a multipart parser...
+```
+
+Large downloads, from memory or a file, with backpressure:
+
+```tigr
+srv.respond_stream(id, resp, 100000000)      # Content-Length known; -1 = chunked
+# in the loop, while srv.can_send(id): srv.send(id, next_piece); at the end srv.finish(id)
+# or let the server do it: serve_file(srv, id, req, "/var/www/video.mp4") / serve_static(srv, id, req, root, req.param("path"))
+# and call pump_files(srv) once per loop turn (tigr_http.static_windows or static_linux).
+```
+
+Multipart (sans-IO, any piece size):
+
+```tigr
+from tigr_http.multipart import MultipartParser, MultipartLimits, boundary_of, MP_PART, MP_DATA, MP_PART_END, MP_DONE, MP_NEED_DATA
+
+p = MultipartParser(boundary_of(req.headers.get("Content-Type")), MultipartLimits())
+p.feed(piece)                          # repeat; p.feed_eof() when the body ends
+ev = p.next()                          # until MP_NEED_DATA
+# MP_PART: ev.part.form_name(), ev.part.file_name(), ev.part.headers; MP_DATA: ev.data; MP_PART_END; MP_DONE
+```
+
+Ranges and conditional requests as a pure decision (what `serve_file` uses):
+
+```tigr
+from tigr_http.serve import ContentInfo, plan_content, BodyCursor
+plan = plan_content(req, ContentInfo(size, mtime, etag, "text/plain"), boundary)
+# plan.status (200, 206, 304, 412, 416), plan.headers, plan.send_size; BodyCursor walks the byte ranges to send
+```
+
+A client with streaming bodies (`tests/net_cli.tg`): `s = http_open("host:port", 5000, ClientConfig())`, `s.send_head(req, length)` (-1 = chunked), `s.send_data(piece)`, `s.end_request()`, `s.read_head()`, `s.read_data()` until `s.done`.
+
+The sans-IO core, unchanged from 0.2:
 
 ```tigr
 from tigr_http.message import Limits, text_response
@@ -37,129 +109,115 @@ from tigr_http.pull import PullSession
 from tigr_http._bytes import utf8, decode_all
 
 session = PullSession(Limits())
-out = session.feed(utf8("GET /hi HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\n\r\n"))
-req = session.next_request()                       # first of two pipelined requests
-assert req.method == "GET" and req.path() == "/hi"
-reply = session.respond(text_response(200, "hello"))   # bytes to write to the peer
-print(decode_all(reply))
+out = session.feed(utf8("GET /hi HTTP/1.1\r\nHost: x\r\n\r\n"))
+req = session.next_request()
+print(decode_all(session.respond(text_response(200, "hello"))))
 ```
-
-`Handler`, `Mux` and middleware (needs a compiler that builds class hierarchies, see Targets):
-
-```tigr
-from tigr_http.message import Limits, Request, Response, text_response
-from tigr_http.server import Handler, Mux, SetHeader, Session
-from tigr_http._bytes import utf8, decode_all
-
-
-class Hello(Handler):
-    def serve(self, req: Request) -> Response:
-        return text_response(200, "hello " + req.param("name") + "\n")
-
-
-mux = Mux()
-mux.get("/hello/{name}", Hello())
-app = SetHeader(mux, "X-Frame-Options", "DENY")
-session = Session(app, Limits())
-print(decode_all(session.feed(utf8("GET /hello/tigr HTTP/1.1\r\n\r\n"))))
-```
-
-Over a socket (`daomai build`, not `run`; `run` does not interpret C calls):
-
-```tigr
-import net
-from tigr_http.streams import serve_listener      # Handler based, Windows x64
-# or: PullSession + socket_read / socket_write / socket_accept (all targets)
-from tigr_http.stream import fetch
-from tigr_http.message import Limits
-
-r = fetch("http://127.0.0.1:8080/hello/tigr", Limits())
-if r.ok:
-    print(str(r.response.status) + " " + r.response.body_text())
-```
-
-`tests/net_server_pull.tg` is a complete pull-style server (builds for Windows and Linux); `tests/net_server.tg` is the `Handler` version.
 
 ## Design
 
-**Sans-IO core.** `ServerConn` and `ClientConn` are state machines fed with bytes (`receive`, `receive_eof`) that report `Event`s (`HEAD`, `DATA`, `END`, `ERROR`, ...) and return the bytes to write. They own no socket and no clock, so one implementation serves TCP, TLS, a file or a test. This is the shape of Rust `h11`/`hyper`'s h1 codec; the `net` adapters are about 100 lines. Splitting the input at any byte gives the same events (`tests/fuzz_test.tg` checks every golden case and thousands of mutations at 1, 2, 3, 7 and 64 byte pieces).
+**Sans-IO core, thin adapters.** `ServerConn` and `ClientConn` are state machines fed with bytes that report events; they own no socket and no clock. `netserver` and `netclient` are the only code that touches sockets (`tigr_net.Poller`, `try_read`, `try_write`), and they are plain functions and concrete classes: no virtual calls, no module variables, so they build for linux-x64 where `Handler` hierarchies cannot. One loop serves any number of connections: each `poll` call does the I/O that is ready and returns one event; a connection waiting for its answer is not read ahead beyond `max_input_buffered`, and an answer is not produced beyond `max_output_pending`, so memory per connection is bounded.
 
-**Byte bodies.** Bodies are `list[int]` (0..255). Header names and values are `str`: valid UTF-8 decodes as UTF-8, other bytes decode byte per code point (Latin-1) so none is dropped. All lengths count bytes. The v0.1.x `str` API counted characters and could not carry a body with a blank line.
+**Streaming.** `ServerConn` already delivers a body as `EV_DATA` events; 0.3 adds the pieces around it: `Limits.max_stream_bytes` (the cap a streaming server enforces on a body it never holds), `respond_length_head` + `respond_stream_data` for an answer of known length, a decision per request (`stream_over`), `Expect: 100-continue` under the application's control, early refusal (`reject`), and backpressure (`can_send`, `SE_DRAINED`). A file is read in 64 KiB pieces by `pump_files`; a 100 MB upload or download keeps the server at 28 to 52 MB (measured, below). Why not `Read`/`Write` interfaces like Go's `io`: the Linux back end of DaoMai 0.2.4 rejects virtual calls, so the source and the sink are the loop itself: you receive pieces and send pieces.
 
-**Headers are an ordered multi-map** (`Headers`): repeated names are kept in wire order, lookups ignore case, `joined()` uses `; ` for `Cookie` and `, ` otherwise. `canonical_key` follows Go's `CanonicalMIMEHeaderKey`.
+**Multipart** is a streaming state machine with the decisions of Go `mime/multipart` (preamble and epilogue ignored, a boundary counts only before white space, a line end or `--`, bare LF files, folded headers, transport padding). Where Go and this module differ, it is listed under [Tests](#tests-and-golden-vectors). Rust `multer` agrees with Go on 42 of the 65 corpus cases; the 23 differences are its own choices (it rejects bare LF, requires `Content-Disposition`, ...) and are not followed.
 
-**Limits** (`Limits`): head bytes (64 KiB), header lines (100), one line (16 KiB; request line 414), body (10 MiB, enforced for `Content-Length` and for the decoded size of chunked bodies), trailers (8 KiB), chunk extensions (1 KiB). Oversized heads fail as soon as the limit is crossed, before the blank line arrives.
+**Content serving is a decision, not an action.** `plan_content` is Go `serveContent`: it gives the status, the headers and the list of byte ranges; a cursor hands the pieces out. So the same code serves a file, a buffer, a ZIP entry or a generated stream, and it is tested against Go byte for byte without any I/O.
 
-**Request smuggling defences** (RFC 9112 section 6.1 and 11.2): a request with both `Transfer-Encoding` and `Content-Length`, a `Transfer-Encoding` that does not end in `chunked`, `Transfer-Encoding` in HTTP/1.0, whitespace before the colon, obsolete line folding, bare CR, NUL and control characters, and conflicting `Content-Length` values are rejected (400, 413, 431, 501 or 505); chunk framing needs CRLF.
+**A replaceable transport.** With `cfg.layered = True` the server stops reading plaintext from the socket: ciphertext waits for `take_cipher_in` (announced by `SE_CIPHER`), plaintext goes in with `feed_plain`, the answer waits in `take_plain_out` (`SE_PLAIN`) and the bytes for the socket go in with `queue_cipher_out`. That is the whole interface; a TLS engine such as the sans-IO `tls.Connection` of tigr-tls sits between the four calls (about 20 lines). No TLS code is here. `tests/net_srv.tg` runs it with an XOR layer and the Go client (`layer_xor=1`), over Windows and Linux.
 
-**Keep-alive and pipelining** (RFC 9112 9.3, 9.6): HTTP/1.1 keeps the connection unless `Connection: close`; HTTP/1.0 only with `Connection: keep-alive` (answered explicitly). Pipelined requests stay buffered; the next is read only after the response to the previous one was produced, so responses leave in order and handlers never overlap. A response that cannot be framed safely, or an unread body, closes the connection (`Connection: close` is added). `Expect: 100-continue` is answered when the head arrives. A 101 response ends HTTP parsing; `take_buffered()` returns the bytes already received for the next protocol (WebSocket).
+**Ownership checker clean.** Every module of the core, the netserver, netclient, multipart, serve, params, gzip, cookies and the static adapters pass `daomai build --strict`. That needed API shapes that differ from 0.2 in small ways (see Breaking changes). The only exception is `server.tg` / `streams.tg` (`Mux.handle`, `serve_stream`), which store a handler passed to a method; Tigr cannot express that under `--strict` (compiler gap 2), so `Mux.route` is the strict-friendly way.
 
-**Response safety.** `respond` validates names and values (header injection), refuses a `Content-Length` that disagrees with the body or a body on 1xx/204/304, and answers 500 instead. HEAD responses keep the length of the body they would have had and send none. Streaming responses use chunked framing (HTTP/1.1) or close-delimited bodies (HTTP/1.0).
+**Limits** (`Limits` and `ServerConfig`): head 64 KiB, header lines, line length, body 10 MiB, stream cap, trailers, chunk extensions, connections (503 beyond `max_connections`), `head_timeout_ms` (408), `idle_timeout_ms`, `body_timeout_ms` (408), `write_timeout_ms` (peer that does not read is dropped), `max_requests_per_conn`, buffered input and output per connection. `shutdown(grace_ms)` stops accepting, finishes running exchanges with `Connection: close`, closes idle connections and the rest at the deadline.
 
-**Routing stays here.** `tigr_http.router` (literal beats parameter beats wildcard, 405 with `Allow`, HEAD from GET) already shipped in this module and the DaoMaiViewPhone-Tigr server imports it; it is about 200 lines coupled to `Mux`, so no separate `tigr-router` module was created. `Mux` is the Go `ServeMux`/axum idea on top: `Handler` is the single small interface (Go's `http.Handler`), middleware wraps a handler, path parameters arrive in `req.param(name)`.
+**Request smuggling defences and the rest of the 0.2 design** (byte bodies, ordered multi-map headers, strict framing, keep-alive and pipelining rules, response validation) are unchanged; see the 0.2.0 README text kept in the sources' module docstrings.
 
-**Two server APIs because of the compiler.** Compiling a program with a `Handler` subclass for linux-x64 fails in `daomai` 0.2.4 (`call_virtual` is outside the Linux SSA pipeline). `PullSession` has no callbacks: the caller loops `feed` / `next_request` / `respond`, so it builds on every target. `Session`, `Mux` and `serve_listener` are the convenient version for targets that build class hierarchies.
+## Memory, the strict checker and the runtime
 
-**What I did not copy.** `httparse` is zero-copy over a borrowed slice; Tigr has no borrowed byte slices, so the parser decodes the head once (ASCII fast path) and cuts fields as zero-copy `str` slices. Go's `Header` is a `map[string][]string` that loses wire order and canonicalizes names; `Headers` keeps order and the sender's spelling. Go unfolds obsolete line folding and accepts `Transfer-Encoding` with `Content-Length`; this module rejects both.
+Native Tigr frees owned values at the end of their scope, but only when the ownership pass can prove who owns them. A violation anywhere (E0403, E0406, E0407, E0650...) makes the values of that type *shared*, together with every type reachable from it, program-wide, and shared values are not freed. `daomai build` without `--strict` accepts the program and the leak is silent. For a server this is the difference between a flat 30 MB and a process that grows by the size of everything it has transferred. Practical rules:
 
-## Breaking changes (v0.2.0)
+- build servers with `--strict` (it refuses until every module passes) or look at `daomai build --explain-shared`;
+- until tigr-net, tigr-deflate and tigr-compression pass `--strict`, use the corrected tigr-net copy and keep gzip out of long-running servers (or accept the growth: `GzipStream`/`compress_response` allocate per response);
+- the findings and reproduction commands are in `work/ecosystem/compiler-gaps-http.md` (item 1).
 
-The v0.1.22 exports all still exist. Behavior of the `str` API in `tigr_http.wire` and `tigr_http.transport` changed:
+## Compression
 
-- `parse_request` and `parse_response` accept a body that contains a blank line (they used to split the whole message on the first `\r\n\r\n` into exactly two parts and reject it).
-- `Content-Length` counts bytes. `"café"` is 5. Before, it was compared with the character count.
-- Repeated header names are accepted. `headers` holds the joined value (`Cookie` lines joined with `; `, others with `, `); every line is in `header_lines`.
-- Chunked bodies are decoded; `Transfer-Encoding` plus `Content-Length`, folded headers, whitespace before the colon and unknown versions are rejected.
-- `serialize_response` accepts an empty `reason` (standard text) and reasons with spaces; `build_request` and `serialize_response` limit and measure bytes, not characters.
-- `receive_request` and `request_once` read until the message is complete (several receives), not one.
-- `serve_routed_*` match the path without the query string.
-- `HttpRequest` and `HttpResponse` gained `body_bytes` and `header_lines`.
+`tigr_http.gzip` compresses a body that is in memory (`compress_response`: only when the client accepts gzip, the type is compressible, the body is at least `min_bytes`, not partial, not already encoded, not `no-transform`; weak `ETag`, `Vary`), a streamed body (`GzipStream.feed` / `sync` / `finish`) and inflates request bodies with a size cap (`gunzip_request`, bomb protection: 33 checks in `tests/test_optional.tg`). Static files can use a precompressed `name.gz` sibling (`Content-Encoding`, `Vary`) with no compression at run time. Speed is that of tigr-compression (about 3 to 5 MB/s compressing).
 
-Migration: nothing to change for ASCII traffic. If you worked around the limits (for example a consumer that carries its own byte parser, as `core/server/srv_http.tg` of DaoMaiViewPhone-Tigr does), you can switch to `ServerConn`/`PullSession` and `Headers`; that is optional.
+## Breaking changes (v0.3.0)
 
-Consumers found in `E:\github`: `DaoMaiViewPhone-Tigr/core/server/srv_api.tg` imports `tigr_http.router` (`Router`, `RouteMatch`), which is unchanged. No other `tigr-*` repository imports `tigr_http`.
+Everything exported by 0.2.0 still exists and behaves the same on its documented paths. Changes:
+
+- **`PullSession.req` and `.ready` internals are gone**; use `next_request()` (unchanged). `PullSession(limits)` sets `limits.max_stream_bytes = 0` (a buffering session never streams).
+- **`ChunkDecoder` keeps the three limits it needs as integers** instead of a reference to the `Limits` object, and `take_out()` returns a copy of the pending bytes.
+- **`Limits` gained `max_stream_bytes`** (default 0 = unchanged), `copy()` and `request_body_cap()`; `Request.copy()`, `Response.copy()`, `Headers.copy()` (faster: no key recomputation) and `Framing.assign()` are new.
+- **A constructor that stores a `Limits` consumes it under `--strict`** (`ServerConn(lim)` moves `lim`; pass a fresh one or `lim.copy()`). Without `--strict` nothing changes. The socket helpers of 0.2 (`stream.tg`) copy the limits they are given.
+- **`Event.request`/`.response`/`.trailers` of `ServerConn`/`ClientConn` are copies** of what the parser built (they were the same objects); mutate yours freely.
+- `Mux.handle` and its shortcuts are unchanged (and still not strict-clean); `Mux.route()` is new, and a route whose handler was never appended answers 500 instead of failing an index check.
+- `ClientConn.send_request_head_length` and `ServerConn.respond_length_head` / `response_done` are new.
+- The private helper class `_Src` of `parser.tg` changed its method signature (`piece(buf, a, b)`); it was never exported.
+
+Consumers found in `E:\github`: `DaoMaiViewPhone-Tigr/core/server/srv_api.tg` imports `tigr_http.router` (unchanged); `tigr-websocket` 0.3.0 imports `PullSession`, `ClientConn`, `Headers`, `Request`, `Response`, `Limits` from v0.2.0 (compatible: no signature changed). No other `tigr-*` module imports `tigr_http`.
 
 ## Tests and golden vectors
 
 ```sh
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 [-Daomai PATH] [-Linux]
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 [-Daomai PATH] [-Linux] [-Interop] [-Net PATH]
 ```
 
-Runs, from a clean checkout: the interpreter and native Windows builds of `core_test` (93 checks), `handler_test` (17), `golden_test` (236 comparisons), `fuzz_test` (5,310 runs) and the older probes, a loopback socket pair for both server styles (including a 70,000 byte POST), and with `-Linux` the Linux-safe programs cross-built for linux-x64 and run in WSL Debian. Last run: all steps passed.
+From a clean checkout it runs, in the interpreter (also with `--strict`), natively and, with `-Linux`, in WSL Debian:
 
-`tests/golden/cases.src` lists 118 inputs (valid, malformed and truncated heads, request and response lines, header edge cases, `Content-Length` and chunked bodies, pipelining). `make_cases.ps1` turns them into `cases.tsv` (hex). Two small programs print what the references decide for the same bytes: `tests/golden/rust` (httparse 1.10.1, `cargo run --release -- ../cases.tsv`) gives `httparse.tsv`, and `tests/golden/go` (Go 1.27.4 `net/http.ReadRequest` and `ReadResponse`, body read with `io.ReadAll`) gives `go.tsv`. `golden_test.tg` requires the same method, target, version, header lines (in order for httparse, sorted for Go), consumed bytes, body and leftover, and the same ok / error / partial class.
+| Test | Compares with | Checks |
+| --- | --- | --- |
+| `core_test`, `handler_test`, `fuzz_test`, probes | unit tests; fuzz at 1, 2, 3, 7, 64 byte pieces | 93, 17, 5,310 runs |
+| `golden_test` | Rust httparse 1.10.1 and Go `net/http.ReadRequest`/`ReadResponse` (118 cases, 24 documented divergences) | 236 |
+| `golden_serve` | Go `http.ServeContent` (go1.27.4): 127 request shapes over `Range`, `If-Range`, `If-Match`, `If-None-Match`, `If-(Un)Modified-Since`, HEAD, POST; status, headers and body bytes | 459 |
+| `golden_multipart` | Go `mime/multipart.Reader`: 65 bodies (preamble, epilogue, boundary look-alikes, bare LF, padding, truncation at every point, folded and malformed headers, odd names) fed whole and in pieces of 1, 2, 5, 17, 4096 bytes; plus the writer | 397 |
+| `golden_params` | Go `mime.ParseMediaType`: 59 values (quotes, escapes, RFC 2231 `*` and continuations, duplicates, junk) | 59 |
+| `test_optional` | gzip round trips, limits and bomb refusal, `Accept-Encoding` q-values, cookies (header parsing, `Set-Cookie`, a jar over two exchanges) | 33 |
+| `interop/run_interop.ps1` | the server against the Go `net/http` client; the Tigr client against a Go server | 89 (Windows) and 89 (Linux) |
 
-`tests/golden/divergence.tsv` lists the 24 cases where this module deliberately decides differently, with the reason; the test fails if a listed case stops differing. Main ones: leading empty lines are skipped (Go rejects); obsolete folding and space before the colon are rejected (Go accepts); only HTTP/1.0 and 1.1 are accepted; `Transfer-Encoding` with `Content-Length`, `Transfer-Encoding` in HTTP/1.0 and an empty `Content-Length` are rejected (Go accepts); `Content-Length: 3, 3` is accepted (Go rejects); more than 100 headers are rejected (like httparse with 100 slots).
+Differences from Go that are decisions, each checked by the test: truncated part headers or a truncated final delimiter line are errors here (Go reports a clean end of input), a space before the colon of a part header is rejected (RFC 9112), and the bytes handed out before a truncation error differ by the held-back delimiter prefix. Multipart `file_name()` returns the parameter as sent; `base_name()` strips directories (both separators).
+
+`tests/golden/multipart/rust` (multer 3.1.0) and the three Go programs regenerate the vectors; `multer.tsv` is the second oracle (42 of 65 agree with Go, see Design).
+
+The interop run (`tests/interop`) starts the Tigr server (`net_srv.tg`) and the Go client (`main.go`) and checks: keep-alive, pipelining, echo, 404/405/HEAD/204, smuggling shapes (`Content-Length` with `Transfer-Encoding`, space before colon), HTTP/1.0, bad version; static files with every range form, multipart/byteranges parsed by Go, 304/412, `If-Range`, precompressed gzip, traversal attempts (`..`, `%2e%2e`, `%5c`, NUL, bad escapes); multipart uploads from Go (fields, 1 MB, boundary look-alike, quoted file names, 50 MB) and a body written by `MultipartWriter` read by Go; uploads (Content-Length, chunked, to a file with a SHA-256 comparison, 100-continue accepted and refused) and downloads (Content-Length, chunked) of the configured size with the server's peak memory; limits (head, request line, body cap, slow head and body 408, idle close, requests per connection, 503 at the connection limit); a replaced transport; graceful shutdown with a download in flight; and the Tigr client against a Go server.
 
 ## Performance
 
-Native release build, Windows x64, DaoMai 0.2.4, three runs (`tests/bench_parse.tg`):
+Native release build, DaoMai 0.2.4, this machine (loopback, Go client; one process, no threads):
 
-| Measure | Result |
-| --- | --- |
-| Request head, 335 bytes, 8 headers (`parse_request_head`) | 62,000-66,000 requests/s, about 20 MB/s |
-| `Content-Length` body, 1 MiB through `ServerConn` | 167-176 MB/s |
-| Chunked body, 1 MiB in 8 KiB chunks | 72-77 MB/s |
-| v0.1.22 `parse_request` (str, same request) | 33,000 requests/s |
-| v0.2.0 `parse_request` (str shell over the byte core) | 25,000-27,000 requests/s |
+| Measure | Windows x64 | linux-x64 (WSL Debian) |
+| --- | --- | --- |
+| Upload, `Content-Length`, streamed to a counter | 49 MB/s (100 MB in 2.0 s) | 32 MB/s |
+| Upload, chunked | 46 MB/s | 26 MB/s |
+| Download, `Content-Length`, generated | 38 MB/s (100 MB in 2.6 s) | 32 MB/s |
+| Download, chunked | 23 MB/s | 29 MB/s |
+| Peak memory of the server for 100 MB in each direction | 52 MB (13 MB at start) | 28 MB (9 MB at start) |
+| Multipart parse (`tests/bench_http3.tg`, 8 MB file part, 64 KiB pieces) | about 47 MB/s | |
+| `plan_content` with a range and a conditional | about 59,000 per second | |
+| `parse_media_type` of a `Content-Disposition` | about 120,000 per second | |
+| 0.2 core: request head parse; `Content-Length` body; chunked body | 62,000 to 66,000 per second; 167 to 176 MB/s; 72 to 77 MB/s | |
 
-The byte API parses about twice as fast as the old `str` parser; the `str` compatibility shell converts to bytes and back and is about 20% slower than v0.1.22 for a request without body. Hot spots found and fixed: `decode_utf8` was slower than a table lookup (35 vs 23 MB/s), the head is decoded once and cut with zero-copy slices (+55%), header-name lowercasing is cached (+30%), and body pieces are copied by slice (`list[a:b]`, 40 to 170 MB/s). Real sockets: a 70,000 byte POST round trip works over loopback on Windows and Linux.
+The transfers are limited by the per-byte conversion between `list[int]` (the HTTP core) and `list[u8]` (the socket layer) and by the poll loop, not by the protocol code.
 
 ## Targets
 
 | Target | What ran |
 | --- | --- |
-| windows-x64 | everything: interpreter, native tests, loopback sockets (both server styles), fetch client |
-| linux-x64 (WSL Debian, cross-built) | `core_test`, `golden_test`, `fuzz_test`, loopback with `PullSession` and `fetch` |
+| windows-x64 | everything: interpreter, `--strict`, native, loopback, the interop run with the Go client, 100 MB transfers |
+| linux-x64 (WSL Debian 12, cross-built) | core, golden (httparse, Go serve, multipart, params), fuzz, loopback with `PullSession`, and the full interop run: `net_srv` (server) and `net_cli` (client) built for Linux, Go client and Go server run in WSL, 89 checks, 100 MB transfers |
 
-Not available on linux-x64 with DaoMai 0.2.4, reported to the compiler owner: virtual calls (so `Handler`, `Mux`, `Session`, `Stream` and `serve_listener` cannot be built there), writes to module variables, and float constants and arithmetic. `net` on Linux reads at most 4096 bytes per call, is limited to localhost, returns `-11` from `tcp_accept` while no client waits (`socket_accept` polls) and reads time out after five seconds. `daomai run` cannot execute C calls: build natively to use sockets. `sys.argv` includes the program path on Windows and not on Linux.
+Not run: macOS and Android (tigr-net does not support them); `gzip` and `cookies` on Linux (tigr-deflate and tigr-cookie list windows-x64 only); `server.tg`/`streams.tg` on Linux (virtual calls). TLS: only the transport interface exists and is tested with a stand-in layer; no TLS code is in this module.
 
 ## Limits
 
-- Socket adapters use `net.send` and `net.recv`, which carry UTF-8 text. Binary bodies are exact in the core but pass over a socket only when they are valid UTF-8, until a byte socket module (`tigr-net`, not released when this was written) provides a `Stream`. The adapters are the only code that depends on this.
-- `fetch` and `post` speak `http://` to an IPv4 address or `localhost`: there is no DNS or TLS module yet. No redirects, cookies, pooling or timeouts.
-- One request is in flight per `ClientConn`; there is no HTTP/2.
-- Trailers are exposed, never validated against the `Trailer` header.
+- HTTP/1.1 only; no HTTP/2 (see tigr-http2), no `Upgrade` helper besides `take_upgraded` and `detach` (the WebSocket adapter in tigr-websocket 0.3 does its own handshake).
+- `netclient` speaks `http://` to a host or address that tigr-net can dial; no redirects, no pooling, no TLS (use `tls_net.tls_dial` with `ClientSession`).
+- Static files: no directory listing, no `Content-Type` sniffing (unknown extension gives `application/octet-stream`), 64 KiB pieces, a file changing while it is sent is not detected.
+- `gzip` leaks until tigr-deflate and tigr-compression pass `--strict`.
+- Names in the Router captures are not percent-decoded (`clean_url_path` decodes a path for the file system).
+- The old text socket helpers (`stream.tg`, `transport.tg`) read at most 4096 bytes per call and carry UTF-8 text only.
 
 ## API reference
 
@@ -167,4 +225,4 @@ The signatures are in [MODULE_MAP.md](MODULE_MAP.md). Every public symbol has a 
 
 ## Origin
 
-The wire rules are implemented from RFC 9110 and RFC 9112. The designs compared and the reference outputs for the golden vectors come from Rust [httparse](https://github.com/seanmonstar/httparse) 1.10.1 (MIT OR Apache-2.0) and Go [`net/http`](https://pkg.go.dev/net/http) and `net/textproto` (go1.27.4, BSD-3-Clause); design ideas (not code) also come from Rust `http`, `hyper` (h1) and `axum` routing, and Go `ServeMux`, `chi` and `httprouter`, known from their documentation. No upstream source code is copied. The upstream notices are in [LICENSE-UPSTREAM](LICENSE-UPSTREAM); this module is under the [MIT license](LICENSE).
+The wire rules are implemented from RFC 9110, RFC 9111 (conditional requests), RFC 9112, RFC 2046 and RFC 7578; RFC 2231 for parameters. The designs compared and the reference outputs for the golden vectors come from Rust [httparse](https://github.com/seanmonstar/httparse) 1.10.1 (MIT OR Apache-2.0) and [multer](https://github.com/rwf2/multer) 3.1.0 (MIT), and Go [`net/http`](https://pkg.go.dev/net/http) (`fs.go` `ServeContent`), `mime`, `mime/multipart` and `net/textproto` (go1.27.4, BSD-3-Clause); design ideas (not code) also come from Rust `http`, `hyper` and `axum`, tower-http `ServeDir`, and Go `ServeMux`, `chi` and `httprouter`, known from their documentation. No upstream source code is copied. The upstream notices are in [LICENSE-UPSTREAM](LICENSE-UPSTREAM); this module is under the [MIT license](LICENSE).

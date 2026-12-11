@@ -93,6 +93,7 @@ class ServePlan:
         self.seg_b = []
 
     def add_literal(self, data: list[int]) -> None:
+        """Append a segment of literal bytes (multipart boundaries and part headers)."""
         a: int = len(self.lit)
         append_bytes(self.lit, data)
         self.seg_kind.append(SEG_LITERAL)
@@ -100,6 +101,7 @@ class ServePlan:
         self.seg_b.append(len(self.lit))
 
     def add_content(self, offset: int, length: int) -> None:
+        """Append a segment of ``length`` content bytes starting at ``offset``."""
         self.seg_kind.append(SEG_CONTENT)
         self.seg_a.append(offset)
         self.seg_b.append(length)
@@ -140,6 +142,7 @@ class BodyCursor:
         self.count = 0
 
     def advance(self, plan: ServePlan, max_bytes: int) -> int:
+        """Hand out the next piece of at most ``max_bytes``: 0 when finished, SEG_LITERAL (bytes in ``data``) or SEG_CONTENT (read ``count`` bytes at ``offset``)."""
         self.kind = 0
         self.data = []
         self.count = 0
@@ -206,10 +209,12 @@ def scan_etag(text: str) -> list[str]:
 
 
 def etag_strong_match(a: str, b: str) -> bool:
+    """RFC 9110 8.8.3.2 strong comparison of two entity tags."""
     return a == b and a != "" and a[0] == "\""
 
 
 def etag_weak_match(a: str, b: str) -> bool:
+    """Weak comparison: equal after dropping ``W/``."""
     x: str = a
     y: str = b
     if x.startswith("W/"):
@@ -423,6 +428,7 @@ def parse_range(header: str, size: int) -> ParsedRanges:
 
 
 def content_range(start: int, length: int, size: int) -> str:
+    """The ``Content-Range`` value ``bytes a-b/size`` for a range."""
     return "bytes " + str(start) + "-" + str(start + length - 1) + "/" + str(size)
 
 

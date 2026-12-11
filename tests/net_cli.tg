@@ -52,6 +52,7 @@ def pattern(offset: int, n: int) -> list[int]:
 def run(base: str, big: int, want_adler: int) -> int:
     failures: int = 0
     cfg: ClientConfig = ClientConfig()
+    cfg.max_stream_bytes = 2000000000
     f: Fetched = http_get(base + "/hello/tigr", cfg)
     failures += report("client/get small", f.ok and f.response.status == 200 and f.response.body_text() == "hello tigr\n", f.error)
     f2: Fetched = http_post(base + "/echo", "text/plain", utf8("posted body"), cfg)

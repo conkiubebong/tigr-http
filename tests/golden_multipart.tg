@@ -8,16 +8,13 @@ from tigr_http.headers import Headers, canonical_key
 from tigr_http._bytes import utf8, decode_all
 
 HEXD: str = "0123456789abcdef"
-failures: int = 0
-checks: int = 0
+state: list[int] = [0, 0]
 
 
 def check(ok: bool, name: str) -> None:
-    global failures
-    global checks
-    checks += 1
+    state[1] += 1
     if not ok:
-        failures += 1
+        state[0] += 1
         print("FAIL " + name)
 
 
@@ -175,8 +172,8 @@ def run() -> None:
             else:
                 check(True, cid)
     writer_checks()
-    print("multipart golden: " + str(checks) + " checks, " + str(failures) + " failures")
-    if failures > 0:
+    print("multipart golden: " + str(state[1]) + " checks, " + str(state[0]) + " failures")
+    if state[0] > 0:
         sys.exit(1)
 
 

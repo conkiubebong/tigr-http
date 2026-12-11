@@ -81,12 +81,15 @@ class GzipStream:
         self.enc = gzip_encoder(level)
 
     def feed(self, data: list[int]) -> list[int]:
+        """Compress a piece; returns the bytes to send now (possibly none)."""
         return self.enc.feed(data)
 
     def sync(self) -> list[int]:
+        """Flush so everything fed so far can be decoded by the peer."""
         return self.enc.flush(2)
 
     def finish(self) -> list[int]:
+        """Finish the stream; returns the last bytes (including the trailer)."""
         return self.enc.finish()
 
 

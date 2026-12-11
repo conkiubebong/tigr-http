@@ -1,0 +1,89 @@
+"""Benchmarks of the 0.3 additions (native release build): multipart parser, multipart writer,
+plan_content, parse_media_type."""
+
+from tigr_net import now_ms
+from tigr_http.multipart import MultipartParser, MultipartLimits, MultipartEvent, MultipartWriter, MP_NEED_DATA, MP_DATA, MP_DONE, MP_ERROR
+from tigr_http.serve import ContentInfo, ServePlan, plan_content
+from tigr_http.params import parse_media_type, MediaParams
+from tigr_http.message import Request
+from tigr_http._bytes import utf8
+
+
+def make_body(size: int) -> list[int]:
+    w: MultipartWriter = MultipartWriter("bench-boundary-0123456789")
+    out: list[int] = w.form_field("a", utf8("small value"))
+    head: list[int] = w.form_file_head("file", "big.bin", "application/octet-stream")
+    out.extend(head)
+    i: int = 0
+    while i < size:
+        out.append((i * 7) % 251)
+        i += 1
+    tail: list[int] = w.finish()
+    out.extend(tail)
+    return out
+
+
+def bench_multipart() -> None:
+    size: int = 8000000
+    body: list[int] = make_body(size)
+    lim: MultipartLimits = MultipartLimits()
+    p: MultipartParser = MultipartParser("bench-boundary-0123456789", lim)
+    t0: int = now_ms()
+    pos: int = 0
+    n: int = len(body)
+    got: int = 0
+    done: bool = False
+    while not done:
+        if pos < n:
+            end: int = pos + 65536
+            if end > n:
+                end = n
+            piece: list[int] = body[pos:end]
+            p.feed(piece)
+            pos = end
+        else:
+            p.feed_eof()
+        while True:
+            ev: MultipartEvent = p.next()
+            if ev.kind == MP_NEED_DATA:
+                break
+            if ev.kind == MP_DATA:
+                got += len(ev.data)
+            if ev.kind == MP_DONE or ev.kind == MP_ERROR:
+                done = True
+                break
+    el: int = now_ms() - t0
+    print("multipart parse " + str(got // 1000000) + " MB payload in " + str(el) + " ms")
+
+
+def bench_plan() -> None:
+    req: Request = Request("GET", "/f")
+    req.headers.add("Range", "bytes=100-199")
+    req.headers.add("If-None-Match", "\"x\"")
+    t0: int = now_ms()
+    i: int = 0
+    total: int = 0
+    while i < 20000:
+        info: ContentInfo = ContentInfo(1000000, 784111777, "\"abc\"", "text/plain")
+        plan: ServePlan = plan_content(req, info, "B")
+        total += plan.send_size
+        i += 1
+    el: int = now_ms() - t0
+    print("plan_content x20000 (range + conditional) in " + str(el) + " ms")
+
+
+def bench_params() -> None:
+    t0: int = now_ms()
+    i: int = 0
+    n: int = 0
+    while i < 20000:
+        mp: MediaParams = parse_media_type("form-data; name=\"field\"; filename=\"report final.pdf\"")
+        n += len(mp.names)
+        i += 1
+    el: int = now_ms() - t0
+    print("parse_media_type x20000 in " + str(el) + " ms")
+
+
+bench_multipart()
+bench_plan()
+bench_params()

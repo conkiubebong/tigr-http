@@ -324,6 +324,7 @@ class HttpServer:
         return self.listener.addr().port
 
     def connections(self) -> int:
+        """Number of open connections."""
         return len(self.slots)
 
     def is_done(self) -> bool:

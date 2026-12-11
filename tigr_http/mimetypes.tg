@@ -33,6 +33,7 @@ def guess_type(path: str) -> str:
 
 
 def guess_type_or_octet_stream(path: str) -> str:
+    """``guess_type`` with ``application/octet-stream`` for an unknown extension."""
     t: str = guess_type(path)
     if t == "":
         return "application/octet-stream"

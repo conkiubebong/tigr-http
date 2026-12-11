@@ -99,6 +99,7 @@ class MultipartPart:
         return n
 
     def content_type(self) -> str:
+        """The part's ``Content-Type`` header (empty when absent)."""
         return self.headers.get("Content-Type")
 
     def copy_headers(self) -> MultipartPart:
@@ -193,9 +194,11 @@ class MultipartParser:
         self.eof = True
 
     def done(self) -> bool:
+        """True after ``MP_DONE``."""
         return self.state == _ST_DONE
 
     def failed(self) -> bool:
+        """True after ``MP_ERROR``."""
         return self.state == _ST_FAILED
 
     def _fail(self, text: str) -> MultipartEvent:
@@ -740,6 +743,7 @@ class MultipartWriter:
         return utf8(text)
 
     def form_field_head(self, name: str) -> list[int]:
+        """The delimiter and headers of a text field; the caller sends the value next."""
         h: Headers = Headers()
         h.add("Content-Disposition", "form-data; name=\"" + escape_quotes(name) + "\"")
         return self.part_head(h)
@@ -751,6 +755,7 @@ class MultipartWriter:
         return out
 
     def form_file_head(self, name: str, filename: str, content_type: str = "application/octet-stream") -> list[int]:
+        """The delimiter and headers of a file part (``Content-Disposition`` with ``filename``, ``Content-Type``); the caller sends the file bytes next."""
         h: Headers = Headers()
         h.add("Content-Disposition", "form-data; name=\"" + escape_quotes(name) + "\"; filename=\"" + escape_quotes(filename) + "\"")
         h.add("Content-Type", content_type)

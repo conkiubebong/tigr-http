@@ -1,6 +1,6 @@
 LICENSE-UPSTREAM
 
-This module's golden vectors (tests/golden) were produced by running the projects below. No source code of either project is included in this repository; the parsing rules were implemented from RFC 9110 and RFC 9112 and checked against their output.
+This module's golden vectors (tests/golden) were produced by running the projects below. No source code of any of them is included in this repository; the parsing rules were implemented from RFC 9110, RFC 9111, RFC 9112, RFC 2046 and RFC 7578 and checked against their output. Go net/http (fs.go: ServeContent, range and precondition handling), mime and mime/multipart are the references for tigr_http.serve, tigr_http.params and tigr_http.multipart; the reading of the rules was done from the documented behavior and the outputs of go1.27.4, the decisions are listed in the README.
 
 === httparse 1.10.1 (https://github.com/seanmonstar/httparse), MIT OR Apache-2.0 ===
 
@@ -26,7 +26,7 @@ THE SOFTWARE.
 
 
 
-=== Go (go1.27.4, net/http and net/textproto; https://go.dev), BSD-3-Clause ===
+=== Go (go1.27.4, net/http, net/textproto, mime and mime/multipart; https://go.dev), BSD-3-Clause ===
 
 Copyright 2009 The Go Authors.
 
@@ -56,3 +56,27 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+
+=== multer 3.1.0 (https://github.com/rwf2/multer), MIT (used as a second oracle of the multipart reader; no code copied) ===
+
+MIT License
+
+Copyright (c) 2020 Rousan Ali
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

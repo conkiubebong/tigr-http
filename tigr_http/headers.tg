@@ -72,6 +72,7 @@ class Headers:
         self.values.append(value)
 
     def has(self, name: str) -> bool:
+        """True when a line with this name (any case) exists."""
         key: str = lower_key(name)
         i: int = 0
         while i < len(self.keys):
@@ -92,6 +93,7 @@ class Headers:
         return ""
 
     def get_all(self, name: str) -> list[str]:
+        """Every value of ``name`` in wire order."""
         key: str = lower_key(name)
         out: list[str] = []
         i: int = 0
@@ -102,6 +104,7 @@ class Headers:
         return out
 
     def count(self, name: str) -> int:
+        """How many lines have this name."""
         key: str = lower_key(name)
         n: int = 0
         i: int = 0
@@ -117,6 +120,7 @@ class Headers:
         self.add(name, value)
 
     def remove(self, name: str) -> None:
+        """Remove every line with this name."""
         key: str = lower_key(name)
         n2: list[str] = []
         k2: list[str] = []
@@ -207,6 +211,7 @@ class Headers:
 
 
 def headers_from_dict(items: dict[str, str]) -> Headers:
+    """A ``Headers`` with one line per dict entry."""
     h: Headers = Headers()
     for name in items.keys():
         h.add(name, items[name])

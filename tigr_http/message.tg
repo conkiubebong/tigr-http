@@ -112,15 +112,19 @@ class Request:
         return t
 
     def host(self) -> str:
+        """The ``Host`` header."""
         return self.headers.get("host")
 
     def body_text(self) -> str:
+        """The body decoded as UTF-8 text."""
         return decode_all(self.body)
 
     def set_body_text(self, text: str) -> None:
+        """Set the body to the UTF-8 bytes of ``text``."""
         self.body = utf8(text)
 
     def minor(self) -> int:
+        """1 for HTTP/1.1, 0 for HTTP/1.0."""
         if self.version == "HTTP/1.0":
             return 0
         return 1
@@ -155,9 +159,11 @@ class Response:
         self.trailers = Headers()
 
     def body_text(self) -> str:
+        """The body decoded as UTF-8 text."""
         return decode_all(self.body)
 
     def set_body_text(self, text: str) -> None:
+        """Set the body to the UTF-8 bytes of ``text``."""
         self.body = utf8(text)
 
     def copy(self) -> Response:
@@ -171,6 +177,7 @@ class Response:
 
 
 def text_response(status: int, text: str, content_type: str = "text/plain; charset=utf-8") -> Response:
+    """A response with a text body and a ``Content-Type`` (default ``text/plain; charset=utf-8``)."""
     r: Response = Response(status)
     r.headers.add("Content-Type", content_type)
     r.body = utf8(text)
@@ -178,6 +185,7 @@ def text_response(status: int, text: str, content_type: str = "text/plain; chars
 
 
 def bytes_response(status: int, content_type: str, data: list[int]) -> Response:
+    """A response with the given bytes as body and a ``Content-Type``."""
     r: Response = Response(status)
     r.headers.add("Content-Type", content_type)
     i: int = 0
@@ -323,6 +331,7 @@ def status_allows_body(status: int) -> bool:
 
 
 def is_token_method(method: str) -> bool:
+    """True when ``method`` is a valid HTTP method token."""
     if len(method) == 0:
         return False
     for ch in method:
@@ -334,4 +343,5 @@ def is_token_method(method: str) -> bool:
 
 
 def method_lower(method: str) -> str:
+    """ASCII lower-case of a method name."""
     return ascii_lower(method)

@@ -34,6 +34,7 @@ class MediaParams:
         self.values = []
 
     def param(self, name: str) -> str:
+        """The value of a parameter by lower-case name, or an empty string."""
         i: int = 0
         while i < len(self.names):
             if self.names[i] == name:
@@ -42,6 +43,7 @@ class MediaParams:
         return ""
 
     def has_param(self, name: str) -> bool:
+        """True when the parameter exists."""
         i: int = 0
         while i < len(self.names):
             if self.names[i] == name:

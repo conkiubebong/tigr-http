@@ -3,11 +3,6 @@ planning/
 __tgcache__/
 *.exe
 *.zip
-tests/golden/rust/target/
-
 target/
-work/
-planning/
-__tgcache__/
-*.exe
-*.zip
+tests/golden/rust/target/
+tests/module_map_api.txt
