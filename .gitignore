@@ -1,0 +1,6 @@
+work/
+planning/
+__tgcache__/
+*.exe
+*.zip
+tests/golden/rust/target/

@@ -1,0 +1,144 @@
+"""Stream interface and handler-driven connection loops (class hierarchies).
+
+``Stream`` is the only thing a loop needs from a transport: ``BufferStream`` is
+in memory, ``NetStream`` wraps a ``net`` socket. A future ``tigr-net`` stream
+only has to subclass ``Stream``. These classes use virtual calls, so they build
+for Windows x64 and the interpreter; Linux builds use ``tigr_http.pull`` and
+``tigr_http.stream`` instead.
+"""
+
+import net
+
+from tigr_http.client import ClientSession
+from tigr_http.message import Limits, Request, Response
+from tigr_http.server import Handler, Session
+from tigr_http.stream import socket_accept, socket_read, socket_write
+from tigr_http._bytes import append_bytes
+
+class Stream:
+    """A bidirectional byte stream. Subclasses override the three methods."""
+
+    def __init__(self) -> None:
+        pass
+
+    def read(self, max_bytes: int) -> list[int]:
+        """Block for up to ``max_bytes`` bytes. An empty list means end of stream."""
+        return []
+
+    def write(self, data: list[int]) -> int:
+        """Send all of ``data``; return its length, or -1 on failure."""
+        return -1
+
+    def close(self) -> None:
+        pass
+
+
+class BufferStream(Stream):
+    """Reads from ``incoming`` in pieces of ``piece`` bytes; collects writes in ``written``."""
+
+    incoming: list[int]
+    pos: int
+    written: list[int]
+    piece: int
+    closed: bool
+
+    def __init__(self, incoming: list[int], piece: int = 4096) -> None:
+        self.incoming = incoming
+        self.pos = 0
+        self.written = []
+        self.piece = piece
+        self.closed = False
+
+    def read(self, max_bytes: int) -> list[int]:
+        out: list[int] = []
+        n: int = max_bytes
+        if n > self.piece:
+            n = self.piece
+        while len(out) < n and self.pos < len(self.incoming):
+            out.append(self.incoming[self.pos])
+            self.pos += 1
+        return out
+
+    def write(self, data: list[int]) -> int:
+        append_bytes(self.written, data)
+        return len(data)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class NetStream(Stream):
+    """A connected ``net`` socket (text based, see ``tigr_http.stream``)."""
+
+    sock: int
+
+    def __init__(self, sock: int) -> None:
+        self.sock = sock
+
+    def read(self, max_bytes: int) -> list[int]:
+        return socket_read(self.sock, max_bytes)
+
+    def write(self, data: list[int]) -> int:
+        return socket_write(self.sock, data)
+
+    def close(self) -> None:
+        net.close(self.sock)
+
+def serve_stream(stream: Stream, handler: Handler, limits: Limits, read_size: int = 16384) -> int:
+    """Serve one connection until it closes; return the number of requests answered
+    (counted as responses written). The caller owns the stream and closes it."""
+    session: Session = Session(handler, limits)
+    answered: int = 0
+    while not session.closed():
+        data: list[int] = stream.read(read_size)
+        out: list[int] = []
+        if len(data) == 0:
+            out = session.feed_eof()
+        else:
+            out = session.feed(data)
+        if len(out) > 0:
+            if stream.write(out) < 0:
+                return answered
+            answered += 1
+        if len(data) == 0:
+            break
+        if session.upgraded():
+            break
+    return answered
+
+
+def serve_listener(listener: int, handler: Handler, limits: Limits, max_connections: int) -> int:
+    """Accept up to ``max_connections`` clients one after another and serve each
+    until it closes. Sequential by design: concurrency is the caller's choice.
+    Returns the number of connections served."""
+    served: int = 0
+    while served < max_connections:
+        client: int = socket_accept(listener)
+        if client < 0:
+            return served
+        stream: NetStream = NetStream(client)
+        serve_stream(stream, handler, limits)
+        stream.close()
+        served += 1
+    return served
+
+
+
+
+def exchange(stream: Stream, req: Request, limits: Limits, read_size: int = 16384) -> ClientSession:
+    """Send ``req`` on ``stream`` and read the response. Check ``done()`` on the result."""
+    session: ClientSession = ClientSession(limits)
+    wire: list[int] = session.start(req)
+    if len(wire) == 0:
+        return session
+    if stream.write(wire) < 0:
+        session.broken = True
+        session.error = "write-failed"
+        return session
+    while not session.done() and not session.failed():
+        data: list[int] = stream.read(read_size)
+        if len(data) == 0:
+            session.feed_eof()
+            break
+        session.feed(data)
+    return session

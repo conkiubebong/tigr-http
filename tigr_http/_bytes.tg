@@ -1,0 +1,250 @@
+"""Byte helpers shared by the HTTP core.
+
+A byte string is a ``list[int]`` with values 0..255. Text becomes bytes through
+UTF-8. Nothing here touches a socket.
+"""
+
+
+def utf8(text: str) -> list[int]:
+    """UTF-8 bytes of ``text`` without a terminator."""
+    z: list[u8] = text.encode_utf8z()
+    out: list[int] = []
+    n: int = len(z) - 1
+    i: int = 0
+    while i < n:
+        out.append(int(z[i]))
+        i += 1
+    return out
+
+
+def ascii_bytes(text: str) -> list[int]:
+    """Bytes of an ASCII-only ``text`` (one byte per character, fast path)."""
+    out: list[int] = []
+    for ch in text:
+        out.append(ord(ch))
+    return out
+
+
+def _ascii_table() -> list[str]:
+    out: list[str] = []
+    i: int = 0
+    while i < 128:
+        out.append(chr(i))
+        i += 1
+    return out
+
+
+CHARS: list[str] = _ascii_table()
+KEY_CACHE: dict[str, str] = {}
+
+
+def decode(data: list[int], start: int, end: int) -> str:
+    """Text of ``data[start:end]``. Valid UTF-8 decodes as UTF-8; anything else
+    (obs-text) decodes byte per code point (Latin-1), so no byte is dropped."""
+    parts: list[str] = []
+    i: int = start
+    while i < end:
+        b: int = data[i]
+        if b >= 128:
+            return _decode_high(data, start, end)
+        parts.append(CHARS[b])
+        i += 1
+    return "".join(parts)
+
+
+def _decode_high(data: list[int], start: int, end: int) -> str:
+    if utf8_valid(data, start, end):
+        raw: list[u8] = []
+        k: int = start
+        while k < end:
+            raw.append(u8(data[k]))
+            k += 1
+        return raw.decode_utf8()
+    parts: list[str] = []
+    m: int = start
+    while m < end:
+        parts.append(chr(data[m]))
+        m += 1
+    return "".join(parts)
+
+
+def lower_key(name: str) -> str:
+    """Lower-case form of a header name, remembered for the names seen before."""
+    if name in KEY_CACHE:
+        return KEY_CACHE[name]
+    key: str = ascii_lower(name)
+    if len(KEY_CACHE) < 1024 and len(name) < 64:
+        KEY_CACHE[name] = key
+    return key
+
+def decode_all(data: list[int]) -> str:
+    return decode(data, 0, len(data))
+
+
+def utf8_valid(data: list[int], start: int, end: int) -> bool:
+    """Strict UTF-8 check: no overlong forms, no surrogates, at most U+10FFFF."""
+    i: int = start
+    while i < end:
+        b: int = data[i]
+        if b < 128:
+            i += 1
+        elif b >= 194 and b <= 223:
+            if i + 1 >= end or (data[i + 1] & 192) != 128:
+                return False
+            i += 2
+        elif b >= 224 and b <= 239:
+            if i + 2 >= end or (data[i + 1] & 192) != 128 or (data[i + 2] & 192) != 128:
+                return False
+            if b == 224 and data[i + 1] < 160:
+                return False
+            if b == 237 and data[i + 1] > 159:
+                return False
+            i += 3
+        elif b >= 240 and b <= 244:
+            if i + 3 >= end or (data[i + 1] & 192) != 128 or (data[i + 2] & 192) != 128 or (data[i + 3] & 192) != 128:
+                return False
+            if b == 240 and data[i + 1] < 144:
+                return False
+            if b == 244 and data[i + 1] > 143:
+                return False
+            i += 4
+        else:
+            return False
+    return True
+
+
+def find(hay: list[int], needle: list[int], start: int) -> int:
+    """Index of the first ``needle`` at or after ``start``, else -1."""
+    n: int = len(hay)
+    m: int = len(needle)
+    if m == 0:
+        return start
+    first: int = needle[0]
+    i: int = start
+    last: int = n - m
+    while i <= last:
+        if hay[i] == first:
+            j: int = 1
+            while j < m and hay[i + j] == needle[j]:
+                j += 1
+            if j == m:
+                return i
+        i += 1
+    return -1
+
+
+def slice_bytes(data: list[int], start: int, end: int) -> list[int]:
+    out: list[int] = []
+    i: int = start
+    while i < end:
+        out.append(data[i])
+        i += 1
+    return out
+
+
+def append_bytes(out: list[int], more: list[int]) -> None:
+    i: int = 0
+    n: int = len(more)
+    while i < n:
+        out.append(more[i])
+        i += 1
+
+
+def append_range(out: list[int], more: list[int], start: int, end: int) -> None:
+    i: int = start
+    while i < end:
+        out.append(more[i])
+        i += 1
+
+
+def append_text(out: list[int], text: str) -> None:
+    """Append the UTF-8 bytes of ``text``."""
+    z: list[u8] = text.encode_utf8z()
+    n: int = len(z) - 1
+    i: int = 0
+    while i < n:
+        out.append(int(z[i]))
+        i += 1
+
+
+def ascii_lower(text: str) -> str:
+    """``text`` with A-Z turned into a-z; other characters untouched."""
+    need: bool = False
+    for ch in text:
+        c: int = ord(ch)
+        if c >= 65 and c <= 90:
+            need = True
+            break
+    if not need:
+        return text
+    out: list[str] = []
+    for ch2 in text:
+        c2: int = ord(ch2)
+        if c2 >= 65 and c2 <= 90:
+            out.append(chr(c2 + 32))
+        else:
+            out.append(ch2)
+    return "".join(out)
+
+
+def is_token_byte(b: int) -> bool:
+    """RFC 9110 tchar."""
+    if b >= 97 and b <= 122:
+        return True
+    if b >= 65 and b <= 90:
+        return True
+    if b >= 48 and b <= 57:
+        return True
+    return b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+
+
+def is_token(text: str) -> bool:
+    if len(text) == 0:
+        return False
+    for ch in text:
+        if not is_token_byte(ord(ch)):
+            return False
+    return True
+
+
+def hex_digit(b: int) -> int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    return -1
+
+
+def hex_lower(v: int) -> str:
+    if v == 0:
+        return "0"
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    x: int = v
+    while x > 0:
+        out.append(digits[x & 15])
+        x = x >> 4
+    out.reverse()
+    return "".join(out)
+
+
+def trim_ows(text: str) -> str:
+    """Trim spaces and horizontal tabs (optional white space)."""
+    i: int = 0
+    j: int = len(text)
+    while i < j and (text[i] == " " or text[i] == "\t"):
+        i += 1
+    while j > i and (text[j - 1] == " " or text[j - 1] == "\t"):
+        j -= 1
+    return text[i:j]
+
+
+def is_ascii(data: list[int], start: int, end: int) -> bool:
+    i: int = start
+    while i < end:
+        if data[i] >= 128:
+            return False
+        i += 1
+    return True

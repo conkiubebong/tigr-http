@@ -1,0 +1,175 @@
+"""Handler-style server API on top of the sans-IO connection.
+
+``Handler`` is the one small interface (Go ``http.Handler``): turn a ``Request``
+into a ``Response``. ``Mux`` routes by method and path pattern using
+``tigr_http.router``; ``Middleware`` wraps another handler. ``Session`` joins a
+``ServerConn`` with a handler: feed it bytes, send back the bytes it returns.
+It owns no socket, so it runs the same over TCP, TLS or a test buffer.
+"""
+
+from tigr_http.pull import PullSession
+from tigr_http.message import Limits, Request, Response, text_response
+from tigr_http.router import RouteMatch, Router
+from tigr_http._bytes import append_bytes
+
+
+class Handler:
+    """Answer one request. Subclass and override ``serve``."""
+
+    def __init__(self) -> None:
+        pass
+
+    def serve(self, req: Request) -> Response:
+        return text_response(404, "404 page not found\n")
+
+
+class NotFound(Handler):
+    """The default answer for an unknown path."""
+
+    def serve(self, req: Request) -> Response:
+        return text_response(404, "404 page not found\n")
+
+
+class Mux(Handler):
+    """Route by method and path pattern (``/users/{id}``, ``/files/{*rest}``).
+
+    Routing rules are those of ``tigr_http.router.Router``: literal paths beat
+    parameters, parameters beat wildcards, an unsupported method on a known path
+    answers 405 with an ``Allow`` header, and HEAD falls back to GET. Captured
+    parameters are available as ``req.param(name)`` inside the handler.
+    """
+
+    router: Router
+    handlers: list[Handler]
+    fallback: Handler
+
+    def __init__(self) -> None:
+        self.router = Router()
+        self.handlers = []
+        self.fallback = NotFound()
+
+    def handle(self, method: str, pattern: str, handler: Handler) -> bool:
+        """Register ``handler``; false for an invalid or conflicting pattern."""
+        if not self.router.add(method, pattern, len(self.handlers)):
+            return False
+        self.handlers.append(handler)
+        return True
+
+    def get(self, pattern: str, handler: Handler) -> bool:
+        return self.handle("GET", pattern, handler)
+
+    def post(self, pattern: str, handler: Handler) -> bool:
+        return self.handle("POST", pattern, handler)
+
+    def put(self, pattern: str, handler: Handler) -> bool:
+        return self.handle("PUT", pattern, handler)
+
+    def delete(self, pattern: str, handler: Handler) -> bool:
+        return self.handle("DELETE", pattern, handler)
+
+    def set_not_found(self, handler: Handler) -> None:
+        self.fallback = handler
+
+    def serve(self, req: Request) -> Response:
+        m: RouteMatch = self.router.resolve(req.method, req.path())
+        if m.status == 200:
+            req.params = m.params
+            return self.handlers[m.handler_id].serve(req)
+        if m.status == 405:
+            r: Response = text_response(405, "405 method not allowed\n")
+            r.headers.add("Allow", m.allow)
+            return r
+        if m.status == 400:
+            return text_response(400, "400 bad request\n")
+        return self.fallback.serve(req)
+
+
+class Middleware(Handler):
+    """A handler that wraps ``next``. Override ``serve`` and call
+    ``self.next.serve(req)`` to continue the chain."""
+
+    next: Handler
+
+    def __init__(self, next: Handler) -> None:
+        self.next = next
+
+    def serve(self, req: Request) -> Response:
+        return self.next.serve(req)
+
+
+class SetHeader(Middleware):
+    """Add one header to every response that does not already have it."""
+
+    name: str
+    value: str
+
+    def __init__(self, next: Handler, name: str, value: str) -> None:
+        self.next = next
+        self.name = name
+        self.value = value
+
+    def serve(self, req: Request) -> Response:
+        r: Response = self.next.serve(req)
+        if not r.headers.has(self.name):
+            r.headers.add(self.name, self.value)
+        return r
+
+
+class MaxBody(Middleware):
+    """Answer 413 when the request body is longer than ``limit`` bytes (a lower
+    bound than ``Limits.max_body_bytes`` for one route tree)."""
+
+    limit: int
+
+    def __init__(self, next: Handler, limit: int) -> None:
+        self.next = next
+        self.limit = limit
+
+    def serve(self, req: Request) -> Response:
+        if len(req.body) > self.limit:
+            return text_response(413, "413 payload too large\n")
+        return self.next.serve(req)
+
+
+class Session:
+    """One server connection: a ``PullSession`` plus a ``Handler``.
+
+    ``feed`` takes bytes read from the peer and returns the bytes to write back.
+    Requests of one batch are answered in order. The session reads a request
+    fully (up to ``Limits.max_body_bytes``) before it calls the handler.
+    """
+
+    pull: PullSession
+    handler: Handler
+
+    def __init__(self, handler: Handler, limits: Limits) -> None:
+        self.pull = PullSession(limits)
+        self.handler = handler
+
+    def feed(self, data: list[int]) -> list[int]:
+        out: list[int] = self.pull.feed(data)
+        self._serve_ready(out)
+        return out
+
+    def feed_eof(self) -> list[int]:
+        out: list[int] = self.pull.feed_eof()
+        self._serve_ready(out)
+        return out
+
+    def closed(self) -> bool:
+        """True when nothing more will be read or written."""
+        return self.pull.closed()
+
+    def upgraded(self) -> bool:
+        """True after a 101 response; take the remaining input with
+        ``pull.conn.take_buffered()`` and speak the new protocol."""
+        return self.pull.upgraded()
+
+    def _serve_ready(self, out: list[int]) -> None:
+        req: Request = self.pull.next_request()
+        while req.method != "":
+            resp: Response = self.handler.serve(req)
+            append_bytes(out, self.pull.respond(resp))
+            if self.pull.upgraded():
+                return
+            req = self.pull.next_request()

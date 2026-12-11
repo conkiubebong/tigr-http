@@ -1,0 +1,160 @@
+"""Thin socket adapters over Tigr's built-in ``net`` module (plain functions).
+
+``socket_read`` and ``socket_write`` carry UTF-8 text through ``net.recv`` and
+``net.send``, so bodies that are not valid UTF-8 are not binary safe on a socket
+until a byte-oriented socket module (``tigr-net``) is available; the sans-IO
+core is byte exact regardless. This module has no class hierarchy, so programs
+that import it build on every target. The ``Stream`` classes and the
+handler-driven loops live in ``tigr_http.streams``.
+"""
+
+import net
+
+from tigr_http.client import ClientSession, Target, build_get, split_url
+from tigr_http.message import Limits, Request, Response
+from tigr_http._bytes import decode_all, utf8
+
+def socket_read(sock: int, max_bytes: int) -> list[int]:
+    """Block for up to ``max_bytes`` bytes from a ``net`` socket; empty means the
+    peer closed (or, on Linux, that nothing arrived for five seconds). At most
+    4096 bytes are read per call, the limit of ``net.recv`` on Linux. Text based
+    (see the module note). Plain function, so programs that avoid class
+    hierarchies build on every target."""
+    n: int = max_bytes
+    if n > 4096:
+        n = 4096
+    return utf8(net.recv(sock, n))
+
+
+def socket_accept(listener: int, max_polls: int = 200000000) -> int:
+    """Accept one client. Windows blocks. The Linux ``net`` listener is
+    non-blocking (``-11`` while nobody is waiting) and Linux builds cannot sleep
+    yet, so this polls up to ``max_polls`` times (a busy wait). Returns the
+    client socket, or a negative number."""
+    polls: int = 0
+    while True:
+        c: int = net.tcp_accept(listener)
+        if c != -11 or polls >= max_polls:
+            return c
+        polls += 1
+
+def socket_write(sock: int, data: list[int]) -> int:
+    """Send all of ``data`` on a ``net`` socket in pieces of at most 4096 bytes
+    (cut at a UTF-8 character boundary); returns ``len(data)`` or -1. Text based
+    (see the module note)."""
+    n: int = len(data)
+    pos: int = 0
+    while pos < n:
+        end: int = pos + 4096
+        if end >= n:
+            end = n
+        else:
+            while end > pos + 1 and (data[end] & 192) == 128:
+                end -= 1
+        sent: int = net.send(sock, decode_all(data[pos:end]))
+        if sent <= 0:
+            return -1
+        pos += sent
+    return n
+
+def exchange_socket(sock: int, req: Request, limits: Limits, read_size: int = 16384) -> ClientSession:
+    """Send ``req`` on a ``net`` socket and read one response. Check ``done()``
+    on the result; the caller closes the socket."""
+    session: ClientSession = ClientSession(limits)
+    wire: list[int] = session.start(req)
+    if len(wire) == 0:
+        return session
+    if socket_write(sock, wire) < 0:
+        session.broken = True
+        session.error = "write-failed"
+        return session
+    while not session.done() and not session.failed():
+        data: list[int] = socket_read(sock, read_size)
+        if len(data) == 0:
+            session.feed_eof()
+            break
+        session.feed(data)
+    return session
+
+
+class FetchResult:
+    """What ``fetch`` and ``post`` return: ``ok`` with a ``response``, or an ``error``."""
+
+    ok: bool
+    error: str
+    response: Response
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.error = ""
+        self.response = Response(0)
+
+
+def _connect_host(host: str) -> str:
+    if host == "localhost":
+        return "127.0.0.1"
+    return host
+
+
+def _connect(host: str, port: int) -> int:
+    """``net.tcp_connect``, with a refused or failed connection as -1 (Windows
+    raises, Linux returns a negative errno)."""
+    sock: int = -1
+    try:
+        sock = net.tcp_connect(host, port)
+    except RuntimeError:
+        sock = -1
+    return sock
+
+
+def do_request(url: str, req: Request, limits: Limits) -> FetchResult:
+    """Connect to the host of ``url``, send ``req`` (which should carry its own
+    Host header) and read one response, then close. Only ``http://`` is
+    supported, and the host must be an IPv4 address or ``localhost`` until DNS
+    and TLS modules exist."""
+    r: FetchResult = FetchResult()
+    t: Target = split_url(url)
+    if not t.ok:
+        r.error = "bad-url"
+        return r
+    if t.scheme != "http":
+        r.error = "unsupported-scheme"
+        return r
+    sock: int = _connect(_connect_host(t.host), t.port)
+    if sock < 0:
+        r.error = "connect-failed"
+        return r
+    req.headers.set("Connection", "close")
+    s: ClientSession = exchange_socket(sock, req, limits)
+    net.close(sock)
+    if s.done():
+        r.ok = True
+        r.response = s.response
+    else:
+        r.error = s.error
+    return r
+
+
+def fetch(url: str, limits: Limits) -> FetchResult:
+    """GET ``url`` (``http://`` only) and return the response."""
+    t: Target = split_url(url)
+    if not t.ok:
+        r: FetchResult = FetchResult()
+        r.error = "bad-url"
+        return r
+    return do_request(url, build_get(t), limits)
+
+
+def post(url: str, content_type: str, body: list[int], limits: Limits) -> FetchResult:
+    """POST ``body`` to ``url`` (``http://`` only)."""
+    t: Target = split_url(url)
+    if not t.ok:
+        r: FetchResult = FetchResult()
+        r.error = "bad-url"
+        return r
+    req: Request = Request("POST", t.path, "HTTP/1.1")
+    req.headers.add("Host", t.authority())
+    req.headers.add("User-Agent", "tigr-http")
+    req.headers.add("Content-Type", content_type)
+    req.body = body
+    return do_request(url, req, limits)

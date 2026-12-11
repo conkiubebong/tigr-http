@@ -1,0 +1,113 @@
+"""Handler API tests: Handler, Mux, Middleware, Session, stream adapters.
+
+These use class hierarchies (virtual calls): Windows x64 native and the
+interpreter. Run from the repository root:  daomai run --path . tests/handler_test.tg
+"""
+
+import sys
+from tigr_http.message import Limits, Request, Response, text_response
+from tigr_http.server import Handler, Mux, SetHeader, MaxBody, Session
+from tigr_http.oneshot import P_OK, Parsed, parse_response_bytes
+from tigr_http.client import ClientSession
+from tigr_http.streams import BufferStream, serve_stream, exchange
+from tigr_http._bytes import decode_all, utf8
+
+counts: list[int] = [0, 0]
+
+
+def check(cond: bool, what: str) -> None:
+    counts[0] = counts[0] + 1
+    if not cond:
+        counts[1] = counts[1] + 1
+        print("FAIL: " + what)
+
+
+def bytes_of(text: str) -> list[int]:
+    return utf8(text)
+
+
+def lim() -> Limits:
+    return Limits()
+
+
+class Echo(Handler):
+    def serve(self, req: Request) -> Response:
+        r: Response = Response(200)
+        r.headers.add("Content-Type", "application/octet-stream")
+        r.headers.add("X-Id", req.param("id"))
+        r.body = req.body
+        return r
+
+
+class Who(Handler):
+    def serve(self, req: Request) -> Response:
+        return text_response(200, "who " + req.param("name") + " " + req.query())
+
+
+def test_session_errors() -> None:
+    s: Session = Session(Handler(), lim())
+    out: list[int] = s.feed(bytes_of("POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n"))
+    check(decode_all(out) == "HTTP/1.1 100 Continue\r\n\r\n", "100 Continue through the handler session")
+    out = s.feed(bytes_of("abc"))
+    check(decode_all(out).startswith("HTTP/1.1 404 Not Found"), "default handler answers 404")
+    s2: Session = Session(Handler(), lim())
+    out = s2.feed(bytes_of("BAD\r\n\r\n"))
+    check(decode_all(out).startswith("HTTP/1.1 400") and s2.closed(), "malformed request closes the session")
+
+def test_mux_and_middleware() -> None:
+    mux: Mux = Mux()
+    check(mux.post("/echo/{id}", Echo()), "register echo")
+    check(mux.get("/who/{name}", Who()), "register who")
+    check(not mux.get("/who/{other}", Who()), "conflicting pattern refused")
+    app: SetHeader = SetHeader(mux, "X-Frame-Options", "DENY")
+    s: Session = Session(app, lim())
+    inb: list[int] = bytes_of("GET /who/ann?x=1 HTTP/1.1\r\nHost: h\r\n\r\nPOST /echo/7 HTTP/1.1\r\nContent-Length: 4\r\n\r\n")
+    for bb in [0, 255, 13, 10]:
+        inb.append(bb)
+    out: list[int] = s.feed(inb)
+    txt: str = decode_all(out)
+    check("who ann x=1" in txt, "route params and query")
+    check("X-Frame-Options: DENY" in txt, "middleware adds a header")
+    check("X-Id: 7" in txt, "second pipelined request answered in order")
+    p: Parsed = parse_response_bytes(out, lim(), False, False)
+    check(p.state == P_OK and decode_all(p.response.body) == "who ann x=1", "first response parses back")
+    rest: list[int] = out[p.consumed:]
+    p = parse_response_bytes(rest, lim(), False, False)
+    check(p.state == P_OK and len(p.response.body) == 4 and p.response.body[1] == 255, "echoed binary body")
+    out = s.feed(bytes_of("DELETE /who/x HTTP/1.1\r\n\r\n"))
+    txt = decode_all(out)
+    check(txt.startswith("HTTP/1.1 405") and "Allow: GET, HEAD" in txt, "405 with Allow")
+    out = s.feed(bytes_of("GET /nope HTTP/1.1\r\n\r\n"))
+    check(decode_all(out).startswith("HTTP/1.1 404"), "404")
+
+
+def test_stream_adapters() -> None:
+    mux: Mux = Mux()
+    mux.post("/echo/{id}", Echo())
+    in_bytes: list[int] = bytes_of("POST /echo/1 HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcPOST /echo/2 HTTP/1.1\r\nConnection: close\r\nContent-Length: 1\r\n\r\nz")
+    st: BufferStream = BufferStream(in_bytes, 7)
+    n: int = serve_stream(st, mux, lim())
+    out: str = decode_all(st.written)
+    check("X-Id: 1" in out and "X-Id: 2" in out and "Connection: close" in out, "serve_stream answers both requests")
+    check(n >= 1, "serve_stream reports writes")
+    resp_bytes: list[int] = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    cs: BufferStream = BufferStream(resp_bytes, 5)
+    req: Request = Request("GET", "/", "HTTP/1.1")
+    req.headers.add("Host", "h")
+    sess: ClientSession = exchange(cs, req, lim())
+    check(sess.done() and decode_all(sess.response.body) == "ok", "exchange over a buffer stream")
+    check(decode_all(cs.written).startswith("GET / HTTP/1.1\r\n"), "exchange wrote the request")
+
+
+
+def main() -> int:
+    test_session_errors()
+    test_mux_and_middleware()
+    test_stream_adapters()
+    print("handler: " + str(counts[0]) + " checks, " + str(counts[1]) + " failures")
+    if counts[1] > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())

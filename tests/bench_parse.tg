@@ -1,0 +1,64 @@
+"""Throughput of the HTTP parser. Build and run natively:
+daomai build tests/bench_parse.tg --path . --release -o bench && ./bench"""
+
+import time
+from tigr_http.message import Limits, Request
+from tigr_http.parser import Head, parse_request_head
+from tigr_http.conn import ServerConn, Event, EV_DATA, EV_END, EV_ERROR, EV_NEED_DATA, EV_HEAD
+from tigr_http.serialize import encode_chunked_body
+from tigr_http._bytes import utf8, append_bytes
+
+
+def main() -> int:
+    head: list[int] = utf8("GET /api/v1/items/42?expand=all HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.5\r\nAccept-Encoding: gzip, deflate\r\nCookie: session=abcdef0123456789; theme=dark\r\nConnection: keep-alive\r\n\r\n")
+    lim: Limits = Limits()
+    n: int = 20000
+    t0: float = time.perf_counter()
+    i: int = 0
+    total: int = 0
+    while i < n:
+        h: Head = parse_request_head(head, 0, lim)
+        total += h.consumed
+        i += 1
+    t1: float = time.perf_counter()
+    secs: float = t1 - t0
+    print("head parse: " + str(n) + " requests, " + str(len(head)) + " bytes each, " + str(int(float(n) / secs)) + " req/s, " + str(float(total) / secs / 1048576.0) + " MB/s")
+
+    payload: list[int] = []
+    k: int = 0
+    while k < 1048576:
+        payload.append(k & 255)
+        k += 1
+    raw: list[int] = utf8("POST /up HTTP/1.1\r\nContent-Length: 1048576\r\n\r\n")
+    append_bytes(raw, payload)
+    t2: float = time.perf_counter()
+    c: ServerConn = ServerConn(lim)
+    c.receive(raw)
+    got: int = 0
+    while True:
+        e: Event = c.poll()
+        if e.kind == EV_DATA:
+            got += len(e.data)
+        elif e.kind == EV_END or e.kind == EV_ERROR or e.kind == EV_NEED_DATA:
+            break
+    t3: float = time.perf_counter()
+    print("content-length body 1 MiB: " + str(got) + " bytes, " + str(1.0 / (t3 - t2)) + " MB/s")
+
+    chunked: list[int] = utf8("POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    append_bytes(chunked, encode_chunked_body(payload, 8192))
+    t4: float = time.perf_counter()
+    c2: ServerConn = ServerConn(lim)
+    c2.receive(chunked)
+    got2: int = 0
+    while True:
+        e2: Event = c2.poll()
+        if e2.kind == EV_DATA:
+            got2 += len(e2.data)
+        elif e2.kind == EV_END or e2.kind == EV_ERROR or e2.kind == EV_NEED_DATA:
+            break
+    t5: float = time.perf_counter()
+    print("chunked body 1 MiB: " + str(got2) + " bytes, " + str(1.0 / (t5 - t4)) + " MB/s")
+    return 0
+
+
+main()

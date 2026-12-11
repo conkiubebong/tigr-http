@@ -6,47 +6,231 @@ Public API and dependency map for **tigr-http**, checked against its package exp
 
 ## Capabilities
 
-Install with `daomai install tigr-http`. Imports: `tigr_http`. No external Tigr packages. Socket helpers use the built-in `net` module. Verified targets: Windows x64 and Linux x64. See the [consumer example](README.md#import).
-
-| Task | Public API | Source owner |
-| --- | --- | --- |
-| Register and resolve HTTP routes using literal, parameter or wildcard paths | `Router.add`, `Router.mount`, `Router.resolve` | `tigr_http/router.tg` |
-| Build requests and parse or serialize HTTP messages | `build_request`, `parse_request`, `parse_response`, `serialize_response` | `tigr_http/wire.tg` |
-| Run one client exchange or a finite sequential server loop | `request_once`, `serve_once`, `serve_routed_n` | `tigr_http/transport.tg` |
-| Compose bounded JSON response bodies | `json_string`, `json_array`, `json_object` | `tigr_http/json.tg` |
-
-The wire codec handles bounded HTTP/1.x messages. Socket helpers require a native build. Callers manage clients and listeners, TLS, redirects and connection pooling.
+See [README.md](README.md#capabilities) for the task table. Imports: `tigr_http` and its submodules. No external Tigr packages; `transport.tg`, `stream.tg` and `streams.tg` use the built-in `net` module. Verified targets: windows-x64 (all), linux-x64 (all but `server.tg` and `streams.tg`, which need virtual calls).
 
 ## Source ownership
 
 - `tigr_http/__init__.tg`
+- `tigr_http/_bytes.tg`
+- `tigr_http/client.tg`
+- `tigr_http/conn.tg`
+- `tigr_http/headers.tg`
 - `tigr_http/json.tg`
+- `tigr_http/message.tg`
+- `tigr_http/oneshot.tg`
+- `tigr_http/parser.tg`
+- `tigr_http/pull.tg`
 - `tigr_http/router.tg`
+- `tigr_http/serialize.tg`
+- `tigr_http/server.tg`
+- `tigr_http/stream.tg`
+- `tigr_http/streams.tg`
 - `tigr_http/transport.tg`
 - `tigr_http/wire.tg`
 
 ## Public API
 
-- `tigr_http/__init__.tg` re-exports `JsonField`, `RouteMatch`, `Router`, `HttpRequest`, `HttpResponse` and the free functions below.
-- `tigr_http/json.tg` — `json_array(values: list[str], max_bytes: int = 1048576)`
-- `tigr_http/json.tg` — `json_bool(value: bool)`
-- `tigr_http/json.tg` — `json_int(value: int)`
-- `tigr_http/json.tg` — `json_null()`
-- `tigr_http/json.tg` — `json_object(fields: list[JsonField], max_bytes: int = 1048576)`
-- `tigr_http/json.tg` — `json_string(value: str, max_bytes: int = 1048576)`
-- `tigr_http/router.tg` — `add(self, method: str, pattern: str, handler_id: int)`
-- `tigr_http/router.tg` — `mount(self, prefix: str, child: Router)`
-- `tigr_http/router.tg` — `resolve(self, method: str, path: str)`
-- `tigr_http/transport.tg` — `receive_request(sock: int, max_bytes: int = 1048576)`
-- `tigr_http/transport.tg` — `request_once(host: str, port: int, request: str, max_bytes: int = 1048576)`
-- `tigr_http/transport.tg` — `send_response(sock: int, response: HttpResponse, max_bytes: int = 1048576)`
-- `tigr_http/transport.tg` — `serve_once(listener: int, response: HttpResponse, max_bytes: int = 1048576)`
-- `tigr_http/transport.tg` — `serve_routed_n(listener: int, router: Router, responses: dict[int, HttpResponse], max_requests: int, max_bytes: int = 1048576)`
-- `tigr_http/transport.tg` — `serve_routed_once(listener: int, router: Router, responses: dict[int, HttpResponse], max_bytes: int = 1048576)`
-- `tigr_http/wire.tg` — `build_request(method: str, target: str, host: str, headers: dict[str, str], body: str, max_bytes: int = 1048576)`
-- `tigr_http/wire.tg` — `parse_request(raw: str, max_bytes: int = 1048576, max_headers: int = 100)`
-- `tigr_http/wire.tg` — `parse_response(raw: str, max_bytes: int = 1048576, max_headers: int = 100)`
-- `tigr_http/wire.tg` — `serialize_response(response: HttpResponse, max_bytes: int = 1048576)`
+- `tigr_http/__init__.tg` re-exports the names of `json`, `router`, `transport`, `wire`, `headers`, `message`, `conn`, `pull`, `client` and `stream`. `server` and `streams` are imported by module name.
+- `tigr_http/_bytes.tg` — `utf8(text: str) -> list[int]`
+- `tigr_http/_bytes.tg` — `ascii_bytes(text: str) -> list[int]`
+- `tigr_http/_bytes.tg` — `decode(data: list[int], start: int, end: int) -> str`
+- `tigr_http/_bytes.tg` — `lower_key(name: str) -> str`
+- `tigr_http/_bytes.tg` — `decode_all(data: list[int]) -> str`
+- `tigr_http/_bytes.tg` — `utf8_valid(data: list[int], start: int, end: int) -> bool`
+- `tigr_http/_bytes.tg` — `find(hay: list[int], needle: list[int], start: int) -> int`
+- `tigr_http/_bytes.tg` — `slice_bytes(data: list[int], start: int, end: int) -> list[int]`
+- `tigr_http/_bytes.tg` — `append_bytes(out: list[int], more: list[int]) -> None`
+- `tigr_http/_bytes.tg` — `append_range(out: list[int], more: list[int], start: int, end: int) -> None`
+- `tigr_http/_bytes.tg` — `append_text(out: list[int], text: str) -> None`
+- `tigr_http/_bytes.tg` — `ascii_lower(text: str) -> str`
+- `tigr_http/_bytes.tg` — `is_token_byte(b: int) -> bool`
+- `tigr_http/_bytes.tg` — `is_token(text: str) -> bool`
+- `tigr_http/_bytes.tg` — `hex_digit(b: int) -> int`
+- `tigr_http/_bytes.tg` — `hex_lower(v: int) -> str`
+- `tigr_http/_bytes.tg` — `trim_ows(text: str) -> str`
+- `tigr_http/_bytes.tg` — `is_ascii(data: list[int], start: int, end: int) -> bool`
+- `tigr_http/client.tg` — class `Target`
+- `tigr_http/client.tg` — `Target.authority(self) -> str`
+- `tigr_http/client.tg` — `split_url(url: str) -> Target`
+- `tigr_http/client.tg` — class `ClientSession`
+- `tigr_http/client.tg` — `ClientSession.start(self, req: Request) -> list[int]`
+- `tigr_http/client.tg` — `ClientSession.feed(self, data: list[int]) -> None`
+- `tigr_http/client.tg` — `ClientSession.feed_eof(self) -> None`
+- `tigr_http/client.tg` — `ClientSession.done(self) -> bool`
+- `tigr_http/client.tg` — `ClientSession.failed(self) -> bool`
+- `tigr_http/client.tg` — `ClientSession.reusable(self) -> bool`
+- `tigr_http/client.tg` — `build_get(target: Target) -> Request`
+- `tigr_http/conn.tg` — class `Event`
+- `tigr_http/conn.tg` — class `ServerConn`
+- `tigr_http/conn.tg` — `ServerConn.receive(self, data: list[int]) -> None`
+- `tigr_http/conn.tg` — `ServerConn.receive_eof(self) -> None`
+- `tigr_http/conn.tg` — `ServerConn.pending(self) -> int`
+- `tigr_http/conn.tg` — `ServerConn.take_buffered(self) -> list[int]`
+- `tigr_http/conn.tg` — `ServerConn.is_closed(self) -> bool`
+- `tigr_http/conn.tg` — `ServerConn.poll(self) -> Event`
+- `tigr_http/conn.tg` — `ServerConn.interim_continue(self) -> list[int]`
+- `tigr_http/conn.tg` — `ServerConn.respond(self, resp: Response) -> list[int]`
+- `tigr_http/conn.tg` — `ServerConn.respond_interim(self, resp: Response) -> list[int]`
+- `tigr_http/conn.tg` — `ServerConn.respond_error(self, status: int, detail: str) -> list[int]`
+- `tigr_http/conn.tg` — `ServerConn.respond_stream_head(self, resp: Response) -> list[int]`
+- `tigr_http/conn.tg` — `ServerConn.respond_stream_data(self, data: list[int]) -> list[int]`
+- `tigr_http/conn.tg` — `ServerConn.respond_stream_end(self, trailers: Headers) -> list[int]`
+- `tigr_http/conn.tg` — class `ClientConn`
+- `tigr_http/conn.tg` — `ClientConn.receive(self, data: list[int]) -> None`
+- `tigr_http/conn.tg` — `ClientConn.receive_eof(self) -> None`
+- `tigr_http/conn.tg` — `ClientConn.reusable(self) -> bool`
+- `tigr_http/conn.tg` — `ClientConn.is_closed(self) -> bool`
+- `tigr_http/conn.tg` — `ClientConn.send_request(self, req: Request) -> list[int]`
+- `tigr_http/conn.tg` — `ClientConn.send_request_head(self, req: Request) -> list[int]`
+- `tigr_http/conn.tg` — `ClientConn.send_request_data(self, data: list[int]) -> list[int]`
+- `tigr_http/conn.tg` — `ClientConn.send_request_end(self, trailers: Headers) -> list[int]`
+- `tigr_http/conn.tg` — `ClientConn.poll(self) -> Event`
+- `tigr_http/conn.tg` — `ClientConn.take_buffered(self) -> list[int]`
+- `tigr_http/headers.tg` — `canonical_key(name: str) -> str`
+- `tigr_http/headers.tg` — `valid_field_value(value: str) -> bool`
+- `tigr_http/headers.tg` — class `Headers`
+- `tigr_http/headers.tg` — `Headers.add(self, name: str, value: str) -> None`
+- `tigr_http/headers.tg` — `Headers.has(self, name: str) -> bool`
+- `tigr_http/headers.tg` — `Headers.get(self, name: str) -> str`
+- `tigr_http/headers.tg` — `Headers.get_all(self, name: str) -> list[str]`
+- `tigr_http/headers.tg` — `Headers.count(self, name: str) -> int`
+- `tigr_http/headers.tg` — `Headers.set(self, name: str, value: str) -> None`
+- `tigr_http/headers.tg` — `Headers.remove(self, name: str) -> None`
+- `tigr_http/headers.tg` — `Headers.joined(self, name: str) -> str`
+- `tigr_http/headers.tg` — `Headers.has_token(self, name: str, token: str) -> bool`
+- `tigr_http/headers.tg` — `Headers.to_dict(self) -> dict[str, str]`
+- `tigr_http/headers.tg` — `Headers.copy(self) -> Headers`
+- `tigr_http/headers.tg` — `Headers.valid(self) -> bool`
+- `tigr_http/headers.tg` — `headers_from_dict(items: dict[str, str]) -> Headers`
+- `tigr_http/json.tg` — class `JsonField`
+- `tigr_http/json.tg` — `json_string(value: str, max_bytes: int = 1048576) -> str`
+- `tigr_http/json.tg` — `json_int(value: int) -> str`
+- `tigr_http/json.tg` — `json_bool(value: bool) -> str`
+- `tigr_http/json.tg` — `json_null() -> str`
+- `tigr_http/json.tg` — `json_array(values: list[str], max_bytes: int = 1048576) -> str`
+- `tigr_http/json.tg` — `json_object(fields: list[JsonField], max_bytes: int = 1048576) -> str`
+- `tigr_http/message.tg` — class `Limits`
+- `tigr_http/message.tg` — class `Request`
+- `tigr_http/message.tg` — `Request.param(self, name: str) -> str`
+- `tigr_http/message.tg` — `Request.path(self) -> str`
+- `tigr_http/message.tg` — `Request.query(self) -> str`
+- `tigr_http/message.tg` — `Request.host(self) -> str`
+- `tigr_http/message.tg` — `Request.body_text(self) -> str`
+- `tigr_http/message.tg` — `Request.set_body_text(self, text: str) -> None`
+- `tigr_http/message.tg` — `Request.minor(self) -> int`
+- `tigr_http/message.tg` — class `Response`
+- `tigr_http/message.tg` — `Response.body_text(self) -> str`
+- `tigr_http/message.tg` — `Response.set_body_text(self, text: str) -> None`
+- `tigr_http/message.tg` — `text_response(status: int, text: str, content_type: str = "text/plain; charset=utf-8") -> Response`
+- `tigr_http/message.tg` — `bytes_response(status: int, content_type: str, data: list[int]) -> Response`
+- `tigr_http/message.tg` — `reason_phrase(status: int) -> str`
+- `tigr_http/message.tg` — `status_allows_body(status: int) -> bool`
+- `tigr_http/message.tg` — `is_token_method(method: str) -> bool`
+- `tigr_http/message.tg` — `method_lower(method: str) -> str`
+- `tigr_http/oneshot.tg` — class `Parsed`
+- `tigr_http/oneshot.tg` — `parse_request_bytes(data: list[int], limits: Limits) -> Parsed`
+- `tigr_http/oneshot.tg` — `parse_response_bytes(data: list[int], limits: Limits, head_request: bool = False, eof: bool = True) -> Parsed`
+- `tigr_http/parser.tg` — class `Head`
+- `tigr_http/parser.tg` — class `Framing`
+- `tigr_http/parser.tg` — `Framing.piece(self, a: int, b: int) -> str`
+- `tigr_http/parser.tg` — `skip_empty_lines(buf: list[int], pos: int) -> int`
+- `tigr_http/parser.tg` — `find_head_end(buf: list[int], start: int, frm: int) -> int`
+- `tigr_http/parser.tg` — `parse_request_head(buf: list[int], start: int, limits: Limits) -> Head`
+- `tigr_http/parser.tg` — `parse_response_head(buf: list[int], start: int, limits: Limits) -> Head`
+- `tigr_http/parser.tg` — `parse_content_length(headers: Headers, max_value: int) -> int`
+- `tigr_http/parser.tg` — `transfer_codings(headers: Headers) -> list[str]`
+- `tigr_http/parser.tg` — `request_framing(headers: Headers, minor: int, limits: Limits) -> Framing`
+- `tigr_http/parser.tg` — `response_framing(headers: Headers, minor: int, status: int, head_request: bool, limits: Limits) -> Framing`
+- `tigr_http/parser.tg` — class `ChunkDecoder`
+- `tigr_http/parser.tg` — `ChunkDecoder.take_out(self) -> list[int]`
+- `tigr_http/parser.tg` — `ChunkDecoder.feed(self, buf: list[int], start: int, end: int) -> int`
+- `tigr_http/parser.tg` — `ChunkDecoder.done(self) -> bool`
+- `tigr_http/parser.tg` — `ChunkDecoder.failed(self) -> bool`
+- `tigr_http/pull.tg` — class `PullSession`
+- `tigr_http/pull.tg` — `PullSession.feed(self, data: list[int]) -> list[int]`
+- `tigr_http/pull.tg` — `PullSession.feed_eof(self) -> list[int]`
+- `tigr_http/pull.tg` — `PullSession.next_request(self) -> Request`
+- `tigr_http/pull.tg` — `PullSession.respond(self, resp: Response) -> list[int]`
+- `tigr_http/pull.tg` — `PullSession.closed(self) -> bool`
+- `tigr_http/pull.tg` — `PullSession.upgraded(self) -> bool`
+- `tigr_http/router.tg` — class `RouteMatch`
+- `tigr_http/router.tg` — `RouteMatch.matches(self, parts: list[str]) -> bool`
+- `tigr_http/router.tg` — `RouteMatch.captures(self, parts: list[str]) -> dict[str, str]`
+- `tigr_http/router.tg` — class `Router`
+- `tigr_http/router.tg` — `Router.add(self, method: str, pattern: str, handler_id: int) -> bool`
+- `tigr_http/router.tg` — `Router.mount(self, prefix: str, child: Router) -> bool`
+- `tigr_http/router.tg` — `Router.resolve(self, method: str, path: str) -> RouteMatch`
+- `tigr_http/serialize.tg` — `check_headers(headers: Headers) -> str`
+- `tigr_http/serialize.tg` — `check_request(req: Request) -> str`
+- `tigr_http/serialize.tg` — `check_response(resp: Response) -> str`
+- `tigr_http/serialize.tg` — `serialize_request_head(req: Request, content_length: int, chunked: bool) -> list[int]`
+- `tigr_http/serialize.tg` — `serialize_response_head(resp: Response, content_length: int, chunked: bool, close: bool) -> list[int]`
+- `tigr_http/serialize.tg` — `encode_chunk(data: list[int]) -> list[int]`
+- `tigr_http/serialize.tg` — `encode_last_chunk(trailers: Headers) -> list[int]`
+- `tigr_http/serialize.tg` — `encode_chunked_body(data: list[int], chunk_size: int = 8192) -> list[int]`
+- `tigr_http/serialize.tg` — `request_to_bytes(req: Request) -> list[int]`
+- `tigr_http/serialize.tg` — `response_to_bytes(resp: Response) -> list[int]`
+- `tigr_http/serialize.tg` — `text_to_bytes(text: str) -> list[int]`
+- `tigr_http/server.tg` — class `Handler`
+- `tigr_http/server.tg` — `Handler.serve(self, req: Request) -> Response`
+- `tigr_http/server.tg` — class `NotFound`
+- `tigr_http/server.tg` — `NotFound.serve(self, req: Request) -> Response`
+- `tigr_http/server.tg` — class `Mux`
+- `tigr_http/server.tg` — `Mux.handle(self, method: str, pattern: str, handler: Handler) -> bool`
+- `tigr_http/server.tg` — `Mux.get(self, pattern: str, handler: Handler) -> bool`
+- `tigr_http/server.tg` — `Mux.post(self, pattern: str, handler: Handler) -> bool`
+- `tigr_http/server.tg` — `Mux.put(self, pattern: str, handler: Handler) -> bool`
+- `tigr_http/server.tg` — `Mux.delete(self, pattern: str, handler: Handler) -> bool`
+- `tigr_http/server.tg` — `Mux.set_not_found(self, handler: Handler) -> None`
+- `tigr_http/server.tg` — `Mux.serve(self, req: Request) -> Response`
+- `tigr_http/server.tg` — class `Middleware`
+- `tigr_http/server.tg` — `Middleware.serve(self, req: Request) -> Response`
+- `tigr_http/server.tg` — class `SetHeader`
+- `tigr_http/server.tg` — `SetHeader.serve(self, req: Request) -> Response`
+- `tigr_http/server.tg` — class `MaxBody`
+- `tigr_http/server.tg` — `MaxBody.serve(self, req: Request) -> Response`
+- `tigr_http/server.tg` — class `Session`
+- `tigr_http/server.tg` — `Session.feed(self, data: list[int]) -> list[int]`
+- `tigr_http/server.tg` — `Session.feed_eof(self) -> list[int]`
+- `tigr_http/server.tg` — `Session.closed(self) -> bool`
+- `tigr_http/server.tg` — `Session.upgraded(self) -> bool`
+- `tigr_http/stream.tg` — `socket_read(sock: int, max_bytes: int) -> list[int]`
+- `tigr_http/stream.tg` — `socket_accept(listener: int, max_polls: int = 200000000) -> int`
+- `tigr_http/stream.tg` — `socket_write(sock: int, data: list[int]) -> int`
+- `tigr_http/stream.tg` — `exchange_socket(sock: int, req: Request, limits: Limits, read_size: int = 16384) -> ClientSession`
+- `tigr_http/stream.tg` — class `FetchResult`
+- `tigr_http/stream.tg` — `do_request(url: str, req: Request, limits: Limits) -> FetchResult`
+- `tigr_http/stream.tg` — `fetch(url: str, limits: Limits) -> FetchResult`
+- `tigr_http/stream.tg` — `post(url: str, content_type: str, body: list[int], limits: Limits) -> FetchResult`
+- `tigr_http/streams.tg` — class `Stream`
+- `tigr_http/streams.tg` — `Stream.read(self, max_bytes: int) -> list[int]`
+- `tigr_http/streams.tg` — `Stream.write(self, data: list[int]) -> int`
+- `tigr_http/streams.tg` — `Stream.close(self) -> None`
+- `tigr_http/streams.tg` — class `BufferStream`
+- `tigr_http/streams.tg` — `BufferStream.read(self, max_bytes: int) -> list[int]`
+- `tigr_http/streams.tg` — `BufferStream.write(self, data: list[int]) -> int`
+- `tigr_http/streams.tg` — `BufferStream.close(self) -> None`
+- `tigr_http/streams.tg` — class `NetStream`
+- `tigr_http/streams.tg` — `NetStream.read(self, max_bytes: int) -> list[int]`
+- `tigr_http/streams.tg` — `NetStream.write(self, data: list[int]) -> int`
+- `tigr_http/streams.tg` — `NetStream.close(self) -> None`
+- `tigr_http/streams.tg` — `serve_stream(stream: Stream, handler: Handler, limits: Limits, read_size: int = 16384) -> int`
+- `tigr_http/streams.tg` — `serve_listener(listener: int, handler: Handler, limits: Limits, max_connections: int) -> int`
+- `tigr_http/streams.tg` — `exchange(stream: Stream, req: Request, limits: Limits, read_size: int = 16384) -> ClientSession`
+- `tigr_http/transport.tg` — `receive_request(sock: int, max_bytes: int = 1048576) -> HttpRequest`
+- `tigr_http/transport.tg` — `send_response(sock: int, response: HttpResponse, max_bytes: int = 1048576) -> int`
+- `tigr_http/transport.tg` — `request_once(host: str, port: int, request: str, max_bytes: int = 1048576) -> HttpResponse`
+- `tigr_http/transport.tg` — `serve_once(listener: int, response: HttpResponse, max_bytes: int = 1048576) -> int`
+- `tigr_http/transport.tg` — `serve_routed_once(listener: int, router: Router, responses: dict[int, HttpResponse], max_bytes: int = 1048576) -> int`
+- `tigr_http/transport.tg` — `serve_routed_n(listener: int, router: Router, responses: dict[int, HttpResponse], max_requests: int, max_bytes: int = 1048576) -> int`
+- `tigr_http/wire.tg` — class `HttpRequest`
+- `tigr_http/wire.tg` — class `HttpResponse`
+- `tigr_http/wire.tg` — `request_from_message(req: Request) -> HttpRequest`
+- `tigr_http/wire.tg` — `response_from_message(resp: Response) -> HttpResponse`
+- `tigr_http/wire.tg` — `build_request(method: str, target: str, host: str, headers: dict[str, str], body: str, max_bytes: int = 1048576) -> str`
+- `tigr_http/wire.tg` — `parse_response(raw: str, max_bytes: int = 1048576, max_headers: int = 100) -> HttpResponse`
+- `tigr_http/wire.tg` — `parse_request(raw: str, max_bytes: int = 1048576, max_headers: int = 100) -> HttpRequest`
+- `tigr_http/wire.tg` — `serialize_response(response: HttpResponse, max_bytes: int = 1048576) -> str`
 
 ## Dependencies
 
@@ -54,6 +238,59 @@ The wire codec handles bounded HTTP/1.x messages. Socket helpers require a nativ
 - `tigr_http/__init__.tg` → `tigr_http.router`
 - `tigr_http/__init__.tg` → `tigr_http.transport`
 - `tigr_http/__init__.tg` → `tigr_http.wire`
+- `tigr_http/__init__.tg` → `tigr_http.headers`
+- `tigr_http/__init__.tg` → `tigr_http.message`
+- `tigr_http/__init__.tg` → `tigr_http.conn`
+- `tigr_http/__init__.tg` → `tigr_http.pull`
+- `tigr_http/__init__.tg` → `tigr_http.client`
+- `tigr_http/__init__.tg` → `tigr_http.stream`
+- `tigr_http/client.tg` → `tigr_http.conn`
+- `tigr_http/client.tg` → `tigr_http.headers`
+- `tigr_http/client.tg` → `tigr_http.message`
+- `tigr_http/client.tg` → `tigr_http._bytes`
+- `tigr_http/conn.tg` → `tigr_http.headers`
+- `tigr_http/conn.tg` → `tigr_http.message`
+- `tigr_http/conn.tg` → `tigr_http.parser`
+- `tigr_http/conn.tg` → `tigr_http.serialize`
+- `tigr_http/conn.tg` → `tigr_http._bytes`
+- `tigr_http/headers.tg` → `tigr_http._bytes`
+- `tigr_http/message.tg` → `tigr_http.headers`
+- `tigr_http/message.tg` → `tigr_http._bytes`
+- `tigr_http/oneshot.tg` → `tigr_http.headers`
+- `tigr_http/oneshot.tg` → `tigr_http.message`
+- `tigr_http/oneshot.tg` → `tigr_http.parser`
+- `tigr_http/parser.tg` → `tigr_http.headers`
+- `tigr_http/parser.tg` → `tigr_http.message`
+- `tigr_http/parser.tg` → `tigr_http._bytes`
+- `tigr_http/pull.tg` → `tigr_http.conn`
+- `tigr_http/pull.tg` → `tigr_http.headers`
+- `tigr_http/pull.tg` → `tigr_http.message`
+- `tigr_http/pull.tg` → `tigr_http._bytes`
+- `tigr_http/serialize.tg` → `tigr_http.headers`
+- `tigr_http/serialize.tg` → `tigr_http.message`
+- `tigr_http/serialize.tg` → `tigr_http._bytes`
+- `tigr_http/server.tg` → `tigr_http.pull`
+- `tigr_http/server.tg` → `tigr_http.message`
+- `tigr_http/server.tg` → `tigr_http.router`
+- `tigr_http/server.tg` → `tigr_http._bytes`
+- `tigr_http/stream.tg` → `net`
+- `tigr_http/stream.tg` → `tigr_http.client`
+- `tigr_http/stream.tg` → `tigr_http.message`
+- `tigr_http/stream.tg` → `tigr_http._bytes`
+- `tigr_http/streams.tg` → `net`
+- `tigr_http/streams.tg` → `tigr_http.client`
+- `tigr_http/streams.tg` → `tigr_http.message`
+- `tigr_http/streams.tg` → `tigr_http.server`
+- `tigr_http/streams.tg` → `tigr_http.stream`
+- `tigr_http/streams.tg` → `tigr_http._bytes`
 - `tigr_http/transport.tg` → `net`
 - `tigr_http/transport.tg` → `tigr_http.router`
 - `tigr_http/transport.tg` → `tigr_http.wire`
+- `tigr_http/transport.tg` → `tigr_http.oneshot`
+- `tigr_http/transport.tg` → `tigr_http.message`
+- `tigr_http/transport.tg` → `tigr_http.stream`
+- `tigr_http/transport.tg` → `tigr_http._bytes`
+- `tigr_http/wire.tg` → `tigr_http.headers`
+- `tigr_http/wire.tg` → `tigr_http.message`
+- `tigr_http/wire.tg` → `tigr_http.oneshot`
+- `tigr_http/wire.tg` → `tigr_http._bytes`

@@ -1,0 +1,23 @@
+# name<TAB>reference<TAB>reason. A listed case must still differ from the reference (checked by golden_test.tg).
+req_leading_crlf	go	RFC 9112 2.2 says a server should ignore empty lines before the request line; httparse does, Go does not.
+req_leading_two_crlf	go	Same: every leading empty line is skipped (bounded by the head limit).
+req_obs_fold	go	RFC 9112 5.2: a server must reject or unfold obsolete line folding; we reject (httparse rejects too), Go unfolds.
+req_space_before_colon	go	RFC 9112 5.1 forbids whitespace between field name and colon; we reject (httparse too), Go accepts.
+req_http12	go	Only HTTP/1.0 and HTTP/1.1 are accepted; others answer 505. httparse agrees.
+req_http20	go	Same.
+req_http09	go	Same.
+req_value_latin1	both	A header value that is not valid UTF-8 is decoded byte per code point (Latin-1) so no byte is lost; the golden hex re-encodes it as UTF-8.
+req_101_headers	go	Default limit is 100 header lines (Limits.max_headers); httparse with 100 slots agrees, Go has no such default.
+msg_cl_empty	go	An empty Content-Length is invalid (RFC 9110 8.6); Go treats it as absent.
+msg_cl_repeated_equal	go	Both lines are kept as received; Go collapses equal duplicates. The length check is equal.
+msg_cl_list_equal	go	"3, 3" is accepted when every member is equal (RFC 9110 8.6); Go rejects.
+msg_chunked_trailer	go	The Trailer header stays visible in Request.headers; Go moves it to a separate field.
+msg_te_and_cl	go	Transfer-Encoding together with Content-Length is rejected with 400 (request smuggling defence); Go lets chunked win.
+msg_te_gzip_chunked	go	A coding list that ends in chunked is framed as chunked and the body is delivered still gzip encoded; Go rejects.
+msg_te_http10	go	Transfer-Encoding in an HTTP/1.0 request is rejected (RFC 9112 6.1); Go accepts.
+resp_status_099	both	A status below 100 is rejected; httparse and Go accept 099.
+resp_double_space	go	Exactly one space after the version; Go accepts more. httparse agrees with us.
+resp_http12	go	Only HTTP/1.0 and HTTP/1.1 are accepted; httparse agrees.
+resp_obs_fold	go	Obsolete line folding is rejected in responses too; httparse agrees.
+resp_bad_reason_ctl	go	Control characters in the reason phrase are rejected; httparse agrees.
+resp_reason_utf8	httparse	httparse reports an empty reason for non-ASCII text; we keep the UTF-8 text.

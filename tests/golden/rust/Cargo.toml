@@ -1,0 +1,8 @@
+[package]
+name = "golden-httparse"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+httparse = "=1.10.1"

@@ -1,20 +1,38 @@
-"""Bounded HTTP/1.1 request parsing and response serialization.
+"""``str`` API for whole HTTP/1.x messages, kept for existing callers.
 
-This is a transport-neutral layer inspired by Rust Hyper and Go net/http. It
-does not open sockets or execute handlers; callers provide one complete request
-buffer and receive a validated request/response value. Limits are explicit so a
-future listener can enforce them before allocation.
+This layer is a thin shell over the byte-based core (``parser``, ``oneshot``,
+``serialize``). New code should use ``Request``/``Response`` from
+``tigr_http.message`` and the connection classes in ``tigr_http.conn``: those
+carry binary bodies and several header lines of one name.
+
+What changed from v0.1.x (see the README, "Breaking changes"): bodies may
+contain any bytes (including blank lines), Content-Length counts bytes and not
+characters, repeated header names are accepted (the dict holds the joined
+value), chunked bodies are decoded, and the raw bytes stay available in
+``body_bytes`` and ``header_lines``.
 """
+
+from tigr_http.headers import Headers, canonical_key, valid_field_value
+from tigr_http.message import Limits, Request, Response, reason_phrase
+from tigr_http.oneshot import P_OK, Parsed, parse_request_bytes, parse_response_bytes
+from tigr_http._bytes import decode_all, utf8, is_token, ascii_lower
 
 
 class HttpRequest:
-    """Parsed request line, headers and body."""
+    """Parsed request line, headers and body (empty ``method`` means invalid).
+
+    ``headers`` maps lower-case names to joined values; ``header_lines`` keeps
+    every line in order; ``body`` is the body decoded as text and
+    ``body_bytes`` the exact bytes.
+    """
 
     method: str
     target: str
     version: str
     headers: dict[str, str]
     body: str
+    body_bytes: list[int]
+    header_lines: Headers
 
     def __init__(self, method: str, target: str, version: str, headers: dict[str, str], body: str) -> None:
         self.method = method
@@ -22,196 +40,167 @@ class HttpRequest:
         self.version = version
         self.headers = headers
         self.body = body
+        self.body_bytes = utf8(body)
+        self.header_lines = Headers()
 
 
 class HttpResponse:
-    """Status, headers and body ready for HTTP/1.1 serialization."""
+    """Status, headers and body ready for HTTP/1.1 serialization (status 0 means invalid)."""
 
     status: int
     reason: str
     headers: dict[str, str]
     body: str
+    body_bytes: list[int]
+    header_lines: Headers
 
     def __init__(self, status: int, reason: str, headers: dict[str, str], body: str) -> None:
         self.status = status
         self.reason = reason
         self.headers = headers
         self.body = body
+        self.body_bytes = utf8(body)
+        self.header_lines = Headers()
+
+
+def _invalid_request() -> HttpRequest:
+    return HttpRequest("", "", "", {}, "")
+
+
+def _invalid_response() -> HttpResponse:
+    return HttpResponse(0, "", {}, "")
+
+
+def _limits(max_bytes: int, max_headers: int) -> Limits:
+    lim: Limits = Limits()
+    lim.max_head_bytes = max_bytes
+    lim.max_body_bytes = max_bytes
+    lim.max_headers = max_headers
+    return lim
+
+
+def request_from_message(req: Request) -> HttpRequest:
+    """Convert a ``Request`` to the ``str`` view."""
+    out: HttpRequest = HttpRequest(req.method, req.target, req.version, req.headers.to_dict(), req.body_text())
+    out.body_bytes = req.body
+    out.header_lines = req.headers
+    return out
+
+
+def response_from_message(resp: Response) -> HttpResponse:
+    """Convert a ``Response`` to the ``str`` view."""
+    reason: str = resp.reason
+    if reason == "":
+        reason = reason_phrase(resp.status)
+    out: HttpResponse = HttpResponse(resp.status, reason, resp.headers.to_dict(), resp.body_text())
+    out.body_bytes = resp.body
+    out.header_lines = resp.headers
+    return out
 
 
 def build_request(method: str, target: str, host: str, headers: dict[str, str], body: str, max_bytes: int = 1048576) -> str:
-    """Build one HTTP/1.1 client request with bounded, safe headers."""
-    if not _valid_token(method) or target == "" or not _header_value(target) or not _header_value(host):
+    """Build one HTTP/1.1 client request with bounded, safe headers.
+
+    Returns an empty string when a part is invalid, a Content-Length header
+    disagrees with the body, or the result exceeds ``max_bytes`` bytes.
+    """
+    body_bytes: int = len(utf8(body))
+    if not is_token(method) or target == "" or not _target_ok(target) or not valid_field_value(host):
         return ""
-    if len(body) > max_bytes:
+    if body_bytes > max_bytes:
         return ""
     lines: list[str] = [method + " " + target + " HTTP/1.1", "host: " + host]
     has_length: bool = False
-    # Iterate the explicit key view so native Linux lowering does not need to
-    # materialize a tuple pair for each dictionary entry.
     for name in headers.keys():
         value: str = headers[name]
-        clean_name: str = name.strip().lower()
-        if clean_name == "host" or not _header_name(clean_name) or not _header_value(value):
+        clean_name: str = ascii_lower(name.strip())
+        if clean_name == "host" or not is_token(clean_name) or not valid_field_value(value):
             return ""
         if clean_name == "content-length":
             has_length = True
-            if value != str(len(body)):
+            if value != str(body_bytes):
                 return ""
         lines.append(clean_name + ": " + value)
     if not has_length:
-        lines.append("content-length: " + str(len(body)))
+        lines.append("content-length: " + str(body_bytes))
     result: str = "\r\n".join(lines) + "\r\n\r\n" + body
-    if len(result) > max_bytes:
+    if len(utf8(result)) > max_bytes:
         return ""
     return result
 
 
-def parse_response(raw: str, max_bytes: int = 1048576, max_headers: int = 100) -> HttpResponse:
-    """Parse one complete HTTP response; status ``0`` marks invalid input."""
-    if len(raw) > max_bytes:
-        return HttpResponse(0, "", {}, "")
-    sections: list[str] = raw.split("\r\n\r\n")
-    if len(sections) != 2:
-        return HttpResponse(0, "", {}, "")
-    lines: list[str] = sections[0].split("\r\n")
-    first: list[str] = lines[0].split(" ")
-    if len(first) != 3 or first[0] != "HTTP/1.1" and first[0] != "HTTP/1.0":
-        return HttpResponse(0, "", {}, "")
-    if len(first[1]) != 3:
-        return HttpResponse(0, "", {}, "")
-    status: int = 0
-    for digit in first[1]:
-        if digit < "0" or digit > "9":
-            return HttpResponse(0, "", {}, "")
-        status = status * 10 + ord(digit) - 48
-    headers: dict[str, str] = {}
-    content_length: int = -1
-    if len(lines) - 1 > max_headers:
-        return HttpResponse(0, "", {}, "")
-    for i in range(1, len(lines)):
-        pair: list[str] = lines[i].split(":")
-        if len(pair) < 2:
-            return HttpResponse(0, "", {}, "")
-        name: str = pair[0].strip().lower()
-        value_parts: list[str] = pair[1:]
-        value: str = ":".join(value_parts).strip()
-        if not _header_name(name) or not _header_value(value) or name in headers:
-            return HttpResponse(0, "", {}, "")
-        headers[name] = value
-        if name == "content-length":
-            content_length = 0
-            for digit in value:
-                if digit < "0" or digit > "9":
-                    return HttpResponse(0, "", {}, "")
-                content_length = content_length * 10 + ord(digit) - 48
-                if content_length > max_bytes:
-                    return HttpResponse(0, "", {}, "")
-    body: str = sections[1]
-    if content_length >= 0 and len(body) != content_length:
-        return HttpResponse(0, "", {}, "")
-    return HttpResponse(status, first[2], headers, body)
-
-
-def _valid_token(value: str) -> bool:
-    token: str = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+def _target_ok(value: str) -> bool:
     if value == "":
         return False
-    for char in value:
-        if char not in token:
+    for ch in value:
+        c: int = ord(ch)
+        if c <= 32 or c == 127:
             return False
     return True
 
+def parse_response(raw: str, max_bytes: int = 1048576, max_headers: int = 100) -> HttpResponse:
+    """Parse one complete HTTP response; status ``0`` marks invalid input.
 
-def _header_name(value: str) -> bool:
-    return _valid_token(value)
-
-
-def _header_value(value: str) -> bool:
-    if "\r" in value or "\n" in value or "\0" in value:
-        return False
-    return value.strip() == value
+    The body is delimited by Content-Length, chunked framing, or the end of
+    ``raw`` when the response carries neither. Trailing bytes after a
+    delimited body make the message invalid (it would be two messages).
+    """
+    data: list[int] = utf8(raw)
+    if len(data) > max_bytes or max_bytes < 1 or max_headers < 1:
+        return _invalid_response()
+    p: Parsed = parse_response_bytes(data, _limits(max_bytes, max_headers), False, True)
+    if p.state != P_OK or p.consumed != len(data):
+        return _invalid_response()
+    return response_from_message(p.response)
 
 
 def parse_request(raw: str, max_bytes: int = 1048576, max_headers: int = 100) -> HttpRequest:
-    """Parse one complete HTTP/1 request, returning ``None`` on invalid input.
+    """Parse one complete HTTP/1 request, returning an empty ``method`` on invalid input.
 
-    The parser accepts HTTP/1.0 and HTTP/1.1, rejects folded headers and
-    conflicting content lengths, and never allocates beyond the caller's byte
-    and header limits.
+    Accepts HTTP/1.0 and HTTP/1.1, rejects folded headers, conflicting content
+    lengths and trailing bytes, and never allocates beyond the byte and header
+    limits. The body may hold any bytes.
     """
-    if len(raw) > max_bytes or max_bytes < 1 or max_headers < 1:
-        return HttpRequest("", "", "", {}, "")
-    sections: list[str] = raw.split("\r\n\r\n")
-    if len(sections) != 2:
-        return HttpRequest("", "", "", {}, "")
-    lines: list[str] = sections[0].split("\r\n")
-    if len(lines) < 2:
-        return HttpRequest("", "", "", {}, "")
-    request_line: list[str] = lines[0].split(" ")
-    if len(request_line) != 3 or not _valid_token(request_line[0]):
-        return HttpRequest("", "", "", {}, "")
-    if request_line[2] != "HTTP/1.0" and request_line[2] != "HTTP/1.1":
-        return HttpRequest("", "", "", {}, "")
-    headers: dict[str, str] = {}
-    content_length: int = 0
-    has_length: bool = False
-    if len(lines) - 1 > max_headers:
-        return HttpRequest("", "", "", {}, "")
-    for i in range(1, len(lines)):
-        pair: list[str] = lines[i].split(":")
-        if len(pair) < 2:
-            return HttpRequest("", "", "", {}, "")
-        name: str = pair[0].strip().lower()
-        value_parts: list[str] = pair[1:]
-        value: str = ":".join(value_parts).strip()
-        if not _header_name(name) or not _header_value(value) or name in headers:
-            return HttpRequest("", "", "", {}, "")
-        headers[name] = value
-        if name == "content-length":
-            if value == "":
-                return HttpRequest("", "", "", {}, "")
-            content_length = 0
-            for digit in value:
-                if digit < "0" or digit > "9":
-                    return HttpRequest("", "", "", {}, "")
-                content_length = content_length * 10 + ord(digit) - 48
-                if content_length > max_bytes:
-                    return HttpRequest("", "", "", {}, "")
-            has_length = True
-    body: str = sections[1]
-    if has_length and len(body) != content_length:
-        return HttpRequest("", "", "", {}, "")
-    if not has_length and len(body) != 0:
-        return HttpRequest("", "", "", {}, "")
-    return HttpRequest(request_line[0], request_line[1], request_line[2], headers, body)
+    data: list[int] = utf8(raw)
+    if len(data) > max_bytes or max_bytes < 1 or max_headers < 1:
+        return _invalid_request()
+    p: Parsed = parse_request_bytes(data, _limits(max_bytes, max_headers))
+    if p.state != P_OK or p.consumed != len(data):
+        return _invalid_request()
+    return request_from_message(p.request)
 
 
 def serialize_response(response: HttpResponse, max_bytes: int = 1048576) -> str:
-    """Serialize a response and reject unsafe header values or oversized output."""
-    if response.status < 100 or response.status > 999 or response.reason == "":
+    """Serialize a response and reject unsafe header values or oversized output.
+
+    Content-Length counts bytes. An empty ``reason`` gets the standard text.
+    """
+    body_bytes: int = len(utf8(response.body))
+    if response.status < 100 or response.status > 999:
         return ""
-    if not _header_value(response.reason) or " " in response.reason:
+    reason: str = response.reason
+    if reason == "":
+        reason = reason_phrase(response.status)
+    if not valid_field_value(reason):
         return ""
-    if len(response.body) > max_bytes:
+    if body_bytes > max_bytes:
         return ""
-    lines: list[str] = ["HTTP/1.1 " + str(response.status) + " " + response.reason]
+    lines: list[str] = ["HTTP/1.1 " + str(response.status) + " " + reason]
     has_length: bool = False
     for name in response.headers.keys():
         value: str = response.headers[name]
-        clean_name: str = name.strip().lower()
-        if not _header_name(clean_name) or not _header_value(value):
+        clean_name: str = ascii_lower(name.strip())
+        if not is_token(clean_name) or not valid_field_value(value):
             return ""
         if clean_name == "content-length":
             has_length = True
-            if value != str(len(response.body)):
+            if value != str(body_bytes):
                 return ""
         lines.append(clean_name + ": " + value)
     if not has_length:
-        lines.append("content-length: " + str(len(response.body)))
+        lines.append("content-length: " + str(body_bytes))
     lines.append("")
     result: str = "\r\n".join(lines) + "\r\n" + response.body
-    if len(result) > max_bytes:
+    if len(utf8(result)) > max_bytes:
         return ""
     return result
-

@@ -1,0 +1,221 @@
+"""Sans-IO HTTP/1.1 client session and URL splitting for ``http://`` requests.
+
+``ClientSession`` joins a ``ClientConn`` with a response aggregator: ``start``
+returns the request bytes, ``feed`` takes what the server sent, and ``done``
+says when ``response`` is complete. Redirects, cookies and pooling are policy
+that belongs above this layer.
+"""
+
+from tigr_http.conn import (
+    EV_CLOSED,
+    EV_DATA,
+    EV_END,
+    EV_ERROR,
+    EV_HEAD,
+    EV_INFO,
+    EV_NEED_DATA,
+    EV_PAUSED,
+    ClientConn,
+    Event,
+)
+from tigr_http.headers import Headers
+from tigr_http.message import Limits, Request, Response
+from tigr_http._bytes import append_bytes, utf8
+
+
+class Target:
+    """The parts of an ``http://host[:port]/path?query`` URL."""
+
+    ok: bool
+    scheme: str
+    host: str
+    port: int
+    path: str
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.scheme = ""
+        self.host = ""
+        self.port = 80
+        self.path = "/"
+
+    def authority(self) -> str:
+        """Value for the Host header: the port is left out when it is the default."""
+        h: str = self.host
+        if ":" in h:
+            h = "[" + h + "]"
+        if (self.scheme == "http" and self.port == 80) or (self.scheme == "https" and self.port == 443):
+            return h
+        return h + ":" + str(self.port)
+
+
+def split_url(url: str) -> Target:
+    """Split an absolute ``http://`` or ``https://`` URL. ``ok`` is false when
+    the scheme, host or port is invalid. A fragment is dropped; an empty path
+    becomes ``/``. A bracketed IPv6 host loses its brackets."""
+    t: Target = Target()
+    sep: int = url.find("://")
+    if sep < 1:
+        return t
+    scheme: str = url[0:sep]
+    if scheme == "http":
+        t.port = 80
+    elif scheme == "https":
+        t.port = 443
+    else:
+        return t
+    t.scheme = scheme
+    rest: str = url[sep + 3:]
+    frag: int = rest.find("#")
+    if frag >= 0:
+        rest = rest[0:frag]
+    slash: int = rest.find("/")
+    q: int = rest.find("?")
+    end: int = len(rest)
+    if slash >= 0:
+        end = slash
+    if q >= 0 and q < end:
+        end = q
+    auth: str = rest[0:end]
+    path: str = rest[end:]
+    if path == "":
+        path = "/"
+    elif path.startswith("?"):
+        path = "/" + path
+    at: int = auth.rfind("@")
+    if at >= 0:
+        auth = auth[at + 1:]
+    host: str = auth
+    port_text: str = ""
+    if auth.startswith("["):
+        close: int = auth.find("]")
+        if close < 0:
+            return t
+        host = auth[1:close]
+        after: str = auth[close + 1:]
+        if after != "":
+            if not after.startswith(":"):
+                return t
+            port_text = after[1:]
+    else:
+        colon: int = auth.rfind(":")
+        if colon >= 0:
+            host = auth[0:colon]
+            port_text = auth[colon + 1:]
+    if host == "":
+        return t
+    for ch in host:
+        c: int = ord(ch)
+        if c <= 32 or c == 127:
+            return t
+    if port_text != "":
+        n: int = 0
+        for d in port_text:
+            if d < "0" or d > "9":
+                return t
+            n = n * 10 + ord(d) - 48
+            if n > 65535:
+                return t
+        if n == 0:
+            return t
+        t.port = n
+    t.host = host
+    t.path = path
+    t.ok = True
+    return t
+
+
+class ClientSession:
+    """One request/response exchange on a ``ClientConn``.
+
+    Call ``start(req)`` and write the returned bytes; ``feed`` what comes back
+    until ``done()`` or ``failed()``. After success, ``reusable()`` tells whether
+    the connection may carry the next request.
+    """
+
+    conn: ClientConn
+    response: Response
+    error: str
+    finished: bool
+    broken: bool
+    got_head: bool
+    body_total: int
+    max_body: int
+
+    def __init__(self, limits: Limits) -> None:
+        self.conn = ClientConn(limits)
+        self.response = Response(0)
+        self.error = ""
+        self.finished = False
+        self.broken = False
+        self.got_head = False
+        self.body_total = 0
+        self.max_body = limits.max_body_bytes
+
+    def start(self, req: Request) -> list[int]:
+        """Bytes to send. Empty when the request is invalid (``error`` says so)."""
+        out: list[int] = self.conn.send_request(req)
+        if len(out) == 0:
+            self.error = "invalid-request"
+            self.broken = True
+        else:
+            self.finished = False
+            self.broken = False
+            self.error = ""
+            self.got_head = False
+            self.response = Response(0)
+        return out
+
+    def feed(self, data: list[int]) -> None:
+        self.conn.receive(data)
+        self._pump()
+
+    def feed_eof(self) -> None:
+        self.conn.receive_eof()
+        self._pump()
+
+    def done(self) -> bool:
+        return self.finished
+
+    def failed(self) -> bool:
+        return self.broken
+
+    def reusable(self) -> bool:
+        return self.finished and self.conn.reusable()
+
+    def _pump(self) -> None:
+        while not self.finished and not self.broken:
+            e: Event = self.conn.poll()
+            k: int = e.kind
+            if k == EV_HEAD:
+                self.response = e.response
+                self.got_head = True
+            elif k == EV_DATA:
+                self.body_total += len(e.data)
+                if self.body_total > self.max_body:
+                    self.broken = True
+                    self.error = "body-too-large"
+                    return
+                append_bytes(self.response.body, e.data)
+            elif k == EV_END:
+                i: int = 0
+                while i < len(e.trailers.names):
+                    self.response.trailers.add(e.trailers.names[i], e.trailers.values[i])
+                    i += 1
+                self.finished = True
+            elif k == EV_ERROR:
+                self.broken = True
+                self.error = e.error
+            elif k == EV_INFO:
+                pass
+            else:
+                return
+
+
+def build_get(target: Target) -> Request:
+    """A GET request for ``target`` with Host and a default User-Agent."""
+    req: Request = Request("GET", target.path, "HTTP/1.1")
+    req.headers.add("Host", target.authority())
+    req.headers.add("User-Agent", "tigr-http")
+    req.headers.add("Accept", "*/*")
+    return req

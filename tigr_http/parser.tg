@@ -1,0 +1,679 @@
+"""Sans-IO HTTP/1.x parsing: start line and headers, body framing, chunked bodies.
+
+Every function works on a byte buffer (``list[int]``) and never reads a socket.
+A parse of an incomplete message reports ``PARTIAL`` so the caller can feed more
+bytes. The rules follow RFC 9112 and are checked against Rust ``httparse`` and
+Go ``net/http`` with golden vectors (see ``tests/golden``).
+
+Decisions where the references differ are listed in the README ("Design").
+"""
+
+from tigr_http.headers import Headers
+from tigr_http.message import Limits
+from tigr_http._bytes import decode, find, hex_digit, is_ascii, is_token_byte, ascii_lower, trim_ows
+
+PARTIAL: int = 0
+COMPLETE: int = 1
+ERROR: int = 2
+
+FRAME_NONE: int = 0
+FRAME_LENGTH: int = 1
+FRAME_CHUNKED: int = 2
+FRAME_UNTIL_CLOSE: int = 3
+
+
+class Head:
+    """Result of parsing a start line plus headers.
+
+    ``state`` is PARTIAL, COMPLETE or ERROR. On ERROR, ``error`` names the
+    rule that failed and ``http_status`` is the status a server should answer
+    (400, 414, 431 or 505). ``consumed`` counts bytes from the start of the
+    buffer through the blank line.
+    """
+
+    state: int
+    error: str
+    http_status: int
+    consumed: int
+    method: str
+    target: str
+    minor: int
+    code: int
+    reason: str
+    headers: Headers
+
+    def __init__(self) -> None:
+        self.state = PARTIAL
+        self.error = ""
+        self.http_status = 0
+        self.consumed = 0
+        self.method = ""
+        self.target = ""
+        self.minor = 1
+        self.code = 0
+        self.reason = ""
+        self.headers = Headers()
+
+
+class Framing:
+    """How the body of a message is delimited."""
+
+    kind: int
+    length: int
+    ok: bool
+    error: str
+    http_status: int
+    keep_alive: bool
+    expect_continue: bool
+    upgrade: bool
+
+    def __init__(self) -> None:
+        self.kind = FRAME_NONE
+        self.length = 0
+        self.ok = True
+        self.error = ""
+        self.http_status = 0
+        self.keep_alive = True
+        self.expect_continue = False
+        self.upgrade = False
+
+
+class _Src:
+    """The head bytes plus, when they are all ASCII, the head decoded once so
+    that fields are cut out as zero-copy slices instead of decoded one by one."""
+
+    buf: list[int]
+    text: str
+    base: int
+    ascii: bool
+
+    def __init__(self, buf: list[int], start: int, end: int) -> None:
+        self.buf = buf
+        self.base = start
+        self.ascii = is_ascii(buf, start, end)
+        self.text = ""
+        if self.ascii:
+            self.text = decode(buf, start, end)
+
+    def piece(self, a: int, b: int) -> str:
+        if self.ascii:
+            return self.text[a - self.base:b - self.base]
+        return decode(self.buf, a, b)
+
+
+def _fail(h: Head, error: str, status: int) -> Head:
+    h.state = ERROR
+    h.error = error
+    h.http_status = status
+    return h
+
+
+def skip_empty_lines(buf: list[int], pos: int) -> int:
+    """Index of the first byte that is not part of a leading empty line.
+
+    RFC 9112 2.2: a server should ignore at least one empty line before the
+    request line. ``httparse`` skips them all; so does this function.
+    """
+    i: int = pos
+    n: int = len(buf)
+    while i < n:
+        b: int = buf[i]
+        if b == 10:
+            i += 1
+        elif b == 13 and i + 1 < n and buf[i + 1] == 10:
+            i += 2
+        else:
+            break
+    return i
+
+
+def find_head_end(buf: list[int], start: int, frm: int) -> int:
+    """Index just after the blank line that ends a head, or -1.
+
+    ``start`` is where the start line begins, ``frm`` is where to resume the
+    scan (pass the previous scan position minus 3 to avoid re-reading a long
+    head on every call). A blank line is LF CRLF, LF LF, CRLF CRLF or CRLF LF.
+    """
+    n: int = len(buf)
+    i: int = frm
+    if i < start:
+        i = start
+    while i < n:
+        if buf[i] == 10:
+            j: int = i - 1
+            if j >= start and buf[j] == 13:
+                j -= 1
+            if j >= start and buf[j] == 10:
+                return i + 1
+        i += 1
+    return -1
+
+
+def _line_end(buf: list[int], pos: int) -> int:
+    """Index of the LF ending the line that starts at ``pos`` (always exists in
+    a head that ``find_head_end`` accepted)."""
+    i: int = pos
+    n: int = len(buf)
+    while i < n and buf[i] != 10:
+        i += 1
+    return i
+
+
+def _content_end(buf: list[int], pos: int, lf: int) -> int:
+    if lf > pos and buf[lf - 1] == 13:
+        return lf - 1
+    return lf
+
+
+def _parse_version(buf: list[int], a: int, b: int) -> int:
+    """0 for HTTP/1.0, 1 for HTTP/1.1, -1 syntax error, -2 unsupported version."""
+    if b - a != 8:
+        if b - a >= 5 and buf[a] == 72 and buf[a + 1] == 84 and buf[a + 2] == 84 and buf[a + 3] == 80 and buf[a + 4] == 47:
+            return -2
+        return -1
+    if buf[a] != 72 or buf[a + 1] != 84 or buf[a + 2] != 84 or buf[a + 3] != 80 or buf[a + 4] != 47:
+        return -1
+    major: int = buf[a + 5]
+    dot: int = buf[a + 6]
+    minor: int = buf[a + 7]
+    if dot != 46 or major < 48 or major > 57 or minor < 48 or minor > 57:
+        return -1
+    if major == 49 and minor == 49:
+        return 1
+    if major == 49 and minor == 48:
+        return 0
+    return -2
+
+
+def _parse_headers(buf: list[int], pos: int, end: int, limits: Limits, h: Head, src: _Src) -> Head:
+    """Parse header lines from ``pos`` until the blank line before ``end``."""
+    count: int = 0
+    p: int = pos
+    while p < end:
+        lf: int = _line_end(buf, p)
+        ce: int = _content_end(buf, p, lf)
+        if ce == p:
+            h.consumed = lf + 1
+            h.state = COMPLETE
+            return h
+        first: int = buf[p]
+        if first == 32 or first == 9:
+            return _fail(h, "obs-fold", 400)
+        if ce - p > limits.max_line_bytes:
+            return _fail(h, "header-line-too-long", 431)
+        i: int = p
+        while i < ce and buf[i] != 58:
+            if not is_token_byte(buf[i]):
+                return _fail(h, "header-name", 400)
+            i += 1
+        if i == p or i >= ce:
+            return _fail(h, "header-name", 400)
+        name_end: int = i
+        vs: int = i + 1
+        while vs < ce and (buf[vs] == 32 or buf[vs] == 9):
+            vs += 1
+        ve: int = ce
+        while ve > vs and (buf[ve - 1] == 32 or buf[ve - 1] == 9):
+            ve -= 1
+        k: int = vs
+        while k < ve:
+            c: int = buf[k]
+            if c == 127 or (c < 32 and c != 9):
+                return _fail(h, "header-value", 400)
+            k += 1
+        count += 1
+        if count > limits.max_headers:
+            return _fail(h, "too-many-headers", 431)
+        h.headers.add(src.piece(p, name_end), src.piece(vs, ve))
+        p = lf + 1
+    return _fail(h, "syntax", 400)
+
+
+def parse_request_head(buf: list[int], start: int, limits: Limits) -> Head:
+    """Parse a request head that begins at ``start`` (after ``skip_empty_lines``).
+
+    Returns PARTIAL while the blank line has not arrived. Accepts HTTP/1.0 and
+    HTTP/1.1; other versions give error ``version`` (505). Rejects obsolete line
+    folding, whitespace before the colon, a bare CR, NUL and other control
+    characters in values, and more than one space in the request line.
+    """
+    h: Head = Head()
+    end: int = find_head_end(buf, start, start)
+    if end < 0:
+        if len(buf) - start > limits.max_head_bytes:
+            return _fail(h, "head-too-large", 431)
+        return h
+    if end - start > limits.max_head_bytes:
+        return _fail(h, "head-too-large", 431)
+    lf: int = _line_end(buf, start)
+    ce: int = _content_end(buf, start, lf)
+    if ce - start > limits.max_line_bytes:
+        return _fail(h, "request-line-too-long", 414)
+    i: int = start
+    while i < ce and is_token_byte(buf[i]):
+        i += 1
+    if i == start or i >= ce or buf[i] != 32:
+        return _fail(h, "method", 400)
+    src: _Src = _Src(buf, start, end)
+    h.method = src.piece(start, i)
+    ts: int = i + 1
+    j: int = ts
+    while j < ce and buf[j] != 32:
+        b: int = buf[j]
+        if b < 32 or b == 127:
+            return _fail(h, "target", 400)
+        j += 1
+    if j == ts or j >= ce:
+        return _fail(h, "syntax", 400)
+    h.target = src.piece(ts, j)
+    v: int = _parse_version(buf, j + 1, ce)
+    if v == -1:
+        return _fail(h, "syntax", 400)
+    if v == -2:
+        return _fail(h, "version", 505)
+    h.minor = v
+    return _parse_headers(buf, lf + 1, end, limits, h, src)
+
+
+def parse_response_head(buf: list[int], start: int, limits: Limits) -> Head:
+    """Parse a response head: ``HTTP/1.x SP 3DIGIT [SP reason]`` and headers."""
+    h: Head = Head()
+    end: int = find_head_end(buf, start, start)
+    if end < 0:
+        if len(buf) - start > limits.max_head_bytes:
+            return _fail(h, "head-too-large", 431)
+        return h
+    if end - start > limits.max_head_bytes:
+        return _fail(h, "head-too-large", 431)
+    lf: int = _line_end(buf, start)
+    ce: int = _content_end(buf, start, lf)
+    if ce - start > limits.max_line_bytes:
+        return _fail(h, "status-line-too-long", 431)
+    if ce - start < 12:
+        return _fail(h, "syntax", 400)
+    src: _Src = _Src(buf, start, end)
+    v: int = _parse_version(buf, start, start + 8)
+    if v == -1:
+        return _fail(h, "syntax", 400)
+    if v == -2:
+        return _fail(h, "version", 505)
+    h.minor = v
+    if buf[start + 8] != 32:
+        return _fail(h, "syntax", 400)
+    code: int = 0
+    k: int = 0
+    while k < 3:
+        d: int = buf[start + 9 + k]
+        if d < 48 or d > 57:
+            return _fail(h, "status", 400)
+        code = code * 10 + d - 48
+        k += 1
+    if code < 100:
+        return _fail(h, "status", 400)
+    h.code = code
+    rs: int = start + 12
+    if rs < ce:
+        if buf[rs] != 32:
+            return _fail(h, "status", 400)
+        rs += 1
+        q: int = rs
+        while q < ce:
+            c: int = buf[q]
+            if c == 127 or (c < 32 and c != 9):
+                return _fail(h, "reason", 400)
+            q += 1
+        h.reason = src.piece(rs, ce)
+    return _parse_headers(buf, lf + 1, end, limits, h, src)
+
+
+def parse_content_length(headers: Headers, max_value: int) -> int:
+    """Value of the Content-Length headers: -1 when absent, -2 when invalid or
+    conflicting, -3 when above ``max_value``. Repeated lines and comma lists are
+    accepted only when every value is equal (RFC 9110 8.6)."""
+    lines: list[str] = headers.get_all("content-length")
+    if len(lines) == 0:
+        return -1
+    value: int = -1
+    for line in lines:
+        for part in line.split(","):
+            t: str = trim_ows(part)
+            if len(t) == 0 or len(t) > 18:
+                if len(t) > 18:
+                    all_digits: bool = True
+                    for ch in t:
+                        if ch < "0" or ch > "9":
+                            all_digits = False
+                    if all_digits:
+                        return -3
+                return -2
+            n: int = 0
+            for ch2 in t:
+                if ch2 < "0" or ch2 > "9":
+                    return -2
+                n = n * 10 + ord(ch2) - 48
+            if value >= 0 and n != value:
+                return -2
+            value = n
+    if value > max_value:
+        return -3
+    return value
+
+
+def transfer_codings(headers: Headers) -> list[str]:
+    """Lower-case transfer codings from every Transfer-Encoding line, in order."""
+    out: list[str] = []
+    for line in headers.get_all("transfer-encoding"):
+        for part in line.split(","):
+            t: str = ascii_lower(trim_ows(part))
+            if len(t) > 0:
+                out.append(t)
+    return out
+
+
+def _connection_keep_alive(headers: Headers, minor: int) -> bool:
+    if headers.has_token("connection", "close"):
+        return False
+    if minor == 0:
+        return headers.has_token("connection", "keep-alive")
+    return True
+
+
+def request_framing(headers: Headers, minor: int, limits: Limits) -> Framing:
+    """Decide how a request body is delimited (RFC 9112 6.3).
+
+    A request with both Transfer-Encoding and Content-Length is rejected
+    (request smuggling defence); Transfer-Encoding must end in ``chunked`` and
+    needs HTTP/1.1; no length and no coding means no body.
+    """
+    f: Framing = Framing()
+    f.keep_alive = _connection_keep_alive(headers, minor)
+    f.expect_continue = minor == 1 and headers.has("expect") and ascii_lower(trim_ows(headers.get("expect"))) == "100-continue"
+    f.upgrade = headers.has_token("connection", "upgrade") and headers.has("upgrade")
+    codings: list[str] = transfer_codings(headers)
+    cl: int = parse_content_length(headers, limits.max_body_bytes)
+    if len(codings) > 0 or headers.has("transfer-encoding"):
+        if cl != -1:
+            f.ok = False
+            f.error = "te-and-content-length"
+            f.http_status = 400
+            return f
+        if minor == 0 or len(codings) == 0:
+            f.ok = False
+            f.error = "transfer-encoding"
+            f.http_status = 400
+            return f
+        last: str = codings[len(codings) - 1]
+        n_chunked: int = 0
+        for c in codings:
+            if c == "chunked":
+                n_chunked += 1
+        if last != "chunked" or n_chunked != 1:
+            f.ok = False
+            f.error = "transfer-encoding"
+            f.http_status = 400
+            return f
+        for c2 in codings:
+            if c2 != "chunked" and c2 != "gzip" and c2 != "deflate" and c2 != "compress" and c2 != "x-gzip" and c2 != "identity":
+                f.ok = False
+                f.error = "unknown-transfer-coding"
+                f.http_status = 501
+                return f
+        f.kind = FRAME_CHUNKED
+        return f
+    if cl == -2:
+        f.ok = False
+        f.error = "content-length"
+        f.http_status = 400
+        return f
+    if cl == -3:
+        f.ok = False
+        f.error = "body-too-large"
+        f.http_status = 413
+        return f
+    if cl > 0:
+        f.kind = FRAME_LENGTH
+        f.length = cl
+    return f
+
+
+def response_framing(headers: Headers, minor: int, status: int, head_request: bool, limits: Limits) -> Framing:
+    """Decide how a response body is delimited (RFC 9112 6.3).
+
+    HEAD responses, 1xx, 204 and 304 have no body. Transfer-Encoding wins over
+    Content-Length (and forces the connection to close). Without either, the body
+    runs until the peer closes.
+    """
+    f: Framing = Framing()
+    f.keep_alive = _connection_keep_alive(headers, minor)
+    if head_request or status < 200 or status == 204 or status == 304:
+        return f
+    codings: list[str] = transfer_codings(headers)
+    cl: int = parse_content_length(headers, limits.max_body_bytes)
+    if len(codings) > 0:
+        if codings[len(codings) - 1] == "chunked":
+            f.kind = FRAME_CHUNKED
+            if cl != -1:
+                f.keep_alive = False
+            return f
+        f.kind = FRAME_UNTIL_CLOSE
+        f.keep_alive = False
+        return f
+    if cl == -2:
+        f.ok = False
+        f.error = "content-length"
+        f.http_status = 502
+        return f
+    if cl == -3:
+        f.ok = False
+        f.error = "body-too-large"
+        f.http_status = 502
+        return f
+    if cl >= 0:
+        if cl > 0:
+            f.kind = FRAME_LENGTH
+            f.length = cl
+        return f
+    f.kind = FRAME_UNTIL_CLOSE
+    f.keep_alive = False
+    return f
+
+
+CHUNK_SIZE: int = 0
+CHUNK_TAIL: int = 1
+CHUNK_DATA: int = 2
+CHUNK_DATA_CR: int = 3
+CHUNK_TRAILERS: int = 4
+CHUNK_DONE: int = 5
+CHUNK_ERROR: int = 6
+CHUNK_DATA_LF: int = 7
+
+
+class ChunkDecoder:
+    """Incremental decoder of a chunked body (RFC 9112 7.1).
+
+    Call ``feed`` with whatever bytes arrived; decoded payload bytes are
+    appended to ``out``. ``state`` becomes CHUNK_DONE after the last chunk and
+    the trailer section, or CHUNK_ERROR (see ``error``). Chunk extensions are
+    skipped (bounded by ``max_chunk_ext_bytes``); trailers land in ``trailers``.
+    """
+
+    state: int
+    error: str
+    http_status: int
+    left: int
+    digits: int
+    size: int
+    tail_len: int
+    saw_cr: bool
+    total: int
+    line: list[int]
+    trailer_bytes: int
+    trailers: Headers
+    limits: Limits
+    out: list[int]
+
+    def __init__(self, limits: Limits) -> None:
+        self.out = []
+        self.state = CHUNK_SIZE
+        self.error = ""
+        self.http_status = 0
+        self.left = 0
+        self.digits = 0
+        self.size = 0
+        self.tail_len = 0
+        self.saw_cr = False
+        self.total = 0
+        self.line = []
+        self.trailer_bytes = 0
+        self.trailers = Headers()
+        self.limits = limits
+
+    def _fail(self, error: str, status: int) -> None:
+        self.state = CHUNK_ERROR
+        self.error = error
+        self.http_status = status
+
+    def _size_line_done(self) -> None:
+        if self.digits == 0:
+            self._fail("chunk-size", 400)
+            return
+        if self.size == 0:
+            self.state = CHUNK_TRAILERS
+            self.line = []
+            return
+        if self.total + self.size > self.limits.max_body_bytes:
+            self._fail("body-too-large", 413)
+            return
+        self.left = self.size
+        self.state = CHUNK_DATA
+
+    def take_out(self) -> list[int]:
+        """Decoded payload produced since the last call."""
+        data: list[int] = self.out
+        self.out = []
+        return data
+
+    def feed(self, buf: list[int], start: int, end: int) -> int:
+        """Consume ``buf[start:end]``; return the index after the last consumed
+        byte. Decoded payload accumulates in ``out`` (read it with ``take_out``)."""
+        i: int = start
+        while i < end and self.state != CHUNK_DONE and self.state != CHUNK_ERROR:
+            st: int = self.state
+            if st == CHUNK_DATA:
+                take: int = end - i
+                if take > self.left:
+                    take = self.left
+                if len(self.out) == 0:
+                    self.out = buf[i:i + take]
+                else:
+                    j: int = 0
+                    while j < take:
+                        self.out.append(buf[i + j])
+                        j += 1
+                i += take
+                self.left -= take
+                self.total += take
+                if self.left == 0:
+                    self.state = CHUNK_DATA_CR
+                continue
+            b: int = buf[i]
+            i += 1
+            if st == CHUNK_SIZE:
+                d: int = hex_digit(b)
+                if d >= 0:
+                    self.digits += 1
+                    if self.digits > 15:
+                        self._fail("chunk-size", 400)
+                    else:
+                        self.size = self.size * 16 + d
+                elif b == 59 or b == 32 or b == 9 or b == 13 or b == 10:
+                    self.state = CHUNK_TAIL
+                    self.tail_len = 0
+                    self.saw_cr = b == 13
+                    if self.digits == 0:
+                        self._fail("chunk-size", 400)
+                    elif b == 10:
+                        self._fail("chunk-size-line-ending", 400)
+                else:
+                    self._fail("chunk-size", 400)
+            elif st == CHUNK_TAIL:
+                if b == 10:
+                    if self.saw_cr:
+                        self._size_line_done()
+                    else:
+                        self._fail("chunk-size-line-ending", 400)
+                elif self.saw_cr:
+                    self._fail("chunk-extension", 400)
+                else:
+                    self.tail_len += 1
+                    if self.tail_len > self.limits.max_chunk_ext_bytes:
+                        self._fail("chunk-extension-too-long", 400)
+                    elif b == 13:
+                        self.saw_cr = True
+                    elif b < 32 and b != 9:
+                        self._fail("chunk-extension", 400)
+                    elif b == 127:
+                        self._fail("chunk-extension", 400)
+            elif st == CHUNK_DATA_CR:
+                if b == 13:
+                    self.state = CHUNK_DATA_LF
+                else:
+                    self._fail("chunk-terminator", 400)
+            elif st == CHUNK_DATA_LF:
+                if b == 10:
+                    self._next_chunk()
+                else:
+                    self._fail("chunk-terminator", 400)
+            elif st == CHUNK_TRAILERS:
+                self._trailer_byte(b)
+        return i
+
+    def _next_chunk(self) -> None:
+        self.state = CHUNK_SIZE
+        self.digits = 0
+        self.size = 0
+
+    def _trailer_byte(self, b: int) -> None:
+        self.trailer_bytes += 1
+        if self.trailer_bytes > self.limits.max_trailer_bytes:
+            self._fail("trailer-too-large", 431)
+            return
+        if b != 10:
+            self.line.append(b)
+            return
+        n: int = len(self.line)
+        if n > 0 and self.line[n - 1] == 13:
+            n -= 1
+        if n == 0:
+            self.state = CHUNK_DONE
+            return
+        c: int = 0
+        while c < n and self.line[c] != 58:
+            if not is_token_byte(self.line[c]):
+                self._fail("trailer", 400)
+                return
+            c += 1
+        if c == 0 or c >= n:
+            self._fail("trailer", 400)
+            return
+        vs: int = c + 1
+        while vs < n and (self.line[vs] == 32 or self.line[vs] == 9):
+            vs += 1
+        ve: int = n
+        while ve > vs and (self.line[ve - 1] == 32 or self.line[ve - 1] == 9):
+            ve -= 1
+        k: int = vs
+        while k < ve:
+            x: int = self.line[k]
+            if x == 127 or (x < 32 and x != 9):
+                self._fail("trailer", 400)
+                return
+            k += 1
+        self.trailers.add(decode(self.line, 0, c), decode(self.line, vs, ve))
+        self.line = []
+
+    def done(self) -> bool:
+        return self.state == CHUNK_DONE
+
+    def failed(self) -> bool:
+        return self.state == CHUNK_ERROR

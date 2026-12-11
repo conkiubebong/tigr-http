@@ -1,0 +1,111 @@
+"""Pull-style server session: no callbacks and no virtual calls.
+
+``PullSession`` joins a ``ServerConn`` with a request aggregator. The caller
+owns the loop:
+
+    out = session.feed(bytes_from_peer)          # bytes to write (100-continue, errors)
+    req = session.next_request()                 # empty method means none is ready
+    while req.method != "":
+        out = session.respond(my_answer(req))    # bytes to write
+        req = session.next_request()
+
+It is the base of ``tigr_http.server.Session`` and works wherever the compiler
+cannot build ``Handler`` subclasses (virtual calls).
+"""
+
+from tigr_http.conn import (
+    EV_CLOSED,
+    EV_DATA,
+    EV_END,
+    EV_ERROR,
+    EV_HEAD,
+    EV_NEED_DATA,
+    EV_PAUSED,
+    PH_RESPOND,
+    PH_UPGRADED,
+    Event,
+    ServerConn,
+)
+from tigr_http.headers import Headers
+from tigr_http.message import Limits, Request, Response
+from tigr_http._bytes import append_bytes
+
+
+class PullSession:
+    """One server connection, driven by the caller."""
+
+    conn: ServerConn
+    req: Request
+    ready: bool
+    answered: int
+
+    def __init__(self, limits: Limits) -> None:
+        self.conn = ServerConn(limits)
+        self.req = Request()
+        self.ready = False
+        self.answered = 0
+
+    def feed(self, data: list[int]) -> list[int]:
+        """Hand over bytes read from the peer; returns bytes to write at once."""
+        self.conn.receive(data)
+        return self._advance()
+
+    def feed_eof(self) -> list[int]:
+        """The peer closed its sending side."""
+        self.conn.receive_eof()
+        return self._advance()
+
+    def next_request(self) -> Request:
+        """The next complete request (body included), or a request with an empty
+        method when none is ready. Answer it with ``respond`` before asking again."""
+        if self.ready:
+            self.ready = False
+            return self.req
+        return Request("", "", "HTTP/1.1")
+
+    def respond(self, resp: Response) -> list[int]:
+        """Wire bytes of the answer to the request last returned by
+        ``next_request``, plus anything produced while moving on to the next
+        pipelined request."""
+        out: list[int] = self.conn.respond(resp)
+        self.answered += 1
+        append_bytes(out, self._advance())
+        return out
+
+    def closed(self) -> bool:
+        """True when nothing more will be read or written."""
+        return self.conn.is_closed()
+
+    def upgraded(self) -> bool:
+        """True after a 101 response; read the rest with ``conn.take_buffered()``."""
+        return self.conn.phase == PH_UPGRADED
+
+    def _advance(self) -> list[int]:
+        out: list[int] = []
+        if self.ready:
+            return out
+        while True:
+            e: Event = self.conn.poll()
+            k: int = e.kind
+            if k == EV_NEED_DATA or k == EV_PAUSED or k == EV_CLOSED:
+                return out
+            if k == EV_HEAD:
+                self.req = e.request
+                if e.expect_continue:
+                    append_bytes(out, self.conn.interim_continue())
+            elif k == EV_DATA:
+                if len(self.req.body) == 0:
+                    self.req.body = e.data[0:len(e.data)]
+                else:
+                    append_bytes(self.req.body, e.data)
+            elif k == EV_END:
+                i: int = 0
+                while i < len(e.trailers.names):
+                    self.req.trailers.add(e.trailers.names[i], e.trailers.values[i])
+                    i += 1
+                self.ready = True
+                return out
+            elif k == EV_ERROR:
+                if self.conn.phase == PH_RESPOND:
+                    append_bytes(out, self.conn.respond_error(e.status, e.error))
+                return out

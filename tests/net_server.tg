@@ -1,0 +1,42 @@
+"""Loopback server for tests/run_tests.ps1: serves N connections on a port."""
+
+import sys
+from tigr_http.message import Limits, Request, Response, text_response
+from tigr_http.server import Handler, Mux
+from tigr_http.streams import serve_listener
+import net
+
+
+class Hello(Handler):
+    def serve(self, req: Request) -> Response:
+        return text_response(200, "hello " + req.param("name") + "\n")
+
+
+class Echo(Handler):
+    def serve(self, req: Request) -> Response:
+        r: Response = Response(200)
+        r.headers.add("Content-Type", "text/plain; charset=utf-8")
+        r.body = req.body
+        return r
+
+
+def main() -> int:
+    # argv holds the program path first on Windows and not on Linux: use the last two
+    n: int = len(sys.argv)
+    port: int = int(sys.argv[n - 2])
+    count: int = int(sys.argv[n - 1])
+    mux: Mux = Mux()
+    mux.get("/hello/{name}", Hello())
+    mux.post("/echo", Echo())
+    listener: int = net.tcp_listen("127.0.0.1", port)
+    if listener < 0:
+        return 2
+    served: int = serve_listener(listener, mux, Limits(), count)
+    net.close(listener)
+    if served != count:
+        return 3
+    print("served " + str(served))
+    return 0
+
+
+sys.exit(main())

@@ -1,7 +1,24 @@
-"""Public package entry point for the Tigr HTTP module."""
+"""Public package entry point for the Tigr HTTP module.
+
+Layers, from the wire up:
+
+- ``tigr_http.parser``, ``serialize``, ``headers``, ``message``: sans-IO HTTP/1.1
+  parsing and serialization with byte bodies.
+- ``tigr_http.conn``: ``ServerConn`` and ``ClientConn`` state machines.
+- ``tigr_http.server`` and ``tigr_http.client``: ``Handler``, ``Mux``, ``Session``
+  and ``ClientSession`` over those machines.
+- ``tigr_http.stream`` and ``tigr_http.transport``: thin socket adapters.
+- ``tigr_http.router``, ``tigr_http.wire``, ``tigr_http.json``: routing, the
+  ``str`` API of v0.1.x and JSON composition.
+"""
 
 from .json import JsonField, json_array, json_bool, json_int, json_null, json_object, json_string
 from .router import RouteMatch, Router
 from .transport import receive_request, request_once, send_response, serve_once, serve_routed_n, serve_routed_once
 from .wire import HttpRequest, HttpResponse, build_request, parse_request, parse_response, serialize_response
-
+from .headers import Headers, canonical_key
+from .message import Limits, Request, Response, bytes_response, reason_phrase, text_response
+from .conn import ClientConn, Event, ServerConn
+from .pull import PullSession
+from .client import ClientSession, split_url
+from .stream import FetchResult, exchange_socket, fetch, post, socket_read, socket_write

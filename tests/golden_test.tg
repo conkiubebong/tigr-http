@@ -1,0 +1,264 @@
+"""Golden test: the parser must decide like Rust httparse and Go net/http.
+
+Run from the repository root:  daomai run --path . tests/golden_test.tg
+
+tests/golden/cases.tsv holds the exact input bytes (hex). httparse.tsv and
+go.tsv hold what httparse 1.10.1 and Go net/http printed for them (made by the
+programs in tests/golden/rust and tests/golden/go). divergence.tsv lists the
+cases where this module deliberately decides differently, with the reason.
+A divergence that no longer differs fails the test, so the list stays honest.
+"""
+
+import fs
+import sys
+from tigr_http.conn import ServerConn, Event, EV_HEAD, EV_DATA, EV_END, EV_ERROR, EV_NEED_DATA, EV_CLOSED, EV_PAUSED
+from tigr_http.message import Limits, Response
+from tigr_http.parser import Head, parse_request_head, parse_response_head, skip_empty_lines, COMPLETE, PARTIAL, ERROR
+from tigr_http.headers import Headers
+from tigr_http._bytes import hex_lower, utf8
+
+
+def hex2(b: int) -> str:
+    h: str = hex_lower(b)
+    if len(h) < 2:
+        return "0" + h
+    return h
+
+
+def hex_of(text: str) -> str:
+    out: list[str] = []
+    for b in utf8(text):
+        out.append(hex2(b))
+    return "".join(out)
+
+
+def hex_bytes(data: list[int]) -> str:
+    out: list[str] = []
+    for b in data:
+        out.append(hex2(b))
+    return "".join(out)
+
+
+def unhex(s: str) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    digits: str = "0123456789abcdef"
+    while i + 1 < len(s):
+        out.append(digits.find(s[i]) * 16 + digits.find(s[i + 1]))
+        i += 2
+    return out
+
+
+def wire_headers(h: Headers) -> str:
+    parts: list[str] = []
+    i: int = 0
+    while i < len(h.names):
+        parts.append(h.keys[i] + "=" + hex_of(h.values[i]))
+        i += 1
+    return ",".join(parts)
+
+
+def sorted_headers(h: Headers) -> str:
+    keys: list[str] = []
+    i: int = 0
+    while i < len(h.keys):
+        if h.keys[i] not in keys:
+            keys.append(h.keys[i])
+        i += 1
+    # insertion sort by byte order of the lower-case name
+    j: int = 1
+    while j < len(keys):
+        k: str = keys[j]
+        m: int = j - 1
+        while m >= 0 and keys[m] > k:
+            keys[m + 1] = keys[m]
+            m -= 1
+        keys[m + 1] = k
+        j += 1
+    parts: list[str] = []
+    for key in keys:
+        if key == "host" or key == "transfer-encoding":
+            continue
+        vals: list[str] = []
+        for v in h.get_all(key):
+            vals.append(hex_of(v))
+        parts.append(key + "=" + "+".join(vals))
+    return ",".join(parts)
+
+
+def ours_head(kind: str, data: list[int]) -> str:
+    """Result of the head parser in httparse's output format."""
+    lim: Limits = Limits()
+    lim.max_headers = 100
+    if kind == "resp":
+        start: int = 0
+        hr: Head = parse_response_head(data, 0, lim)
+        if hr.state == PARTIAL:
+            return "partial"
+        if hr.state == ERROR:
+            return "err"
+        return "ok|" + str(hr.code) + "|" + hex_of(hr.reason) + "|" + str(hr.minor) + "|" + str(hr.consumed) + "|" + wire_headers(hr.headers)
+    s: int = skip_empty_lines(data, 0)
+    if s >= len(data):
+        return "partial"
+    h: Head = parse_request_head(data, s, lim)
+    if h.state == PARTIAL:
+        return "partial"
+    if h.state == ERROR:
+        return "err"
+    return "ok|" + h.method + "|" + hex_of(h.target) + "|" + str(h.minor) + "|" + str(h.consumed) + "|" + wire_headers(h.headers)
+
+
+def ours_conn(kind: str, data: list[int]) -> str:
+    """Result of a server connection that got the bytes and then EOF, in Go's format."""
+    c: ServerConn = ServerConn(Limits())
+    c.receive(data)
+    c.receive_eof()
+    line: str = ""
+    body: list[int] = []
+    got_head: bool = False
+    steps: int = 0
+    while steps < 100000:
+        steps += 1
+        e: Event = c.poll()
+        if e.kind == EV_HEAD:
+            got_head = True
+            v: int = 1
+            if e.request.version == "HTTP/1.0":
+                v = 0
+            line = "ok|" + e.request.method + "|" + hex_of(e.request.target) + "|" + str(v) + "|"
+            line += str(c.pos) + "|" + sorted_headers(e.request.headers)
+            if kind == "req":
+                return line
+        elif e.kind == EV_DATA:
+            for b in e.data:
+                body.append(b)
+        elif e.kind == EV_END:
+            return line + "|body=" + hex_bytes(body) + "|rest=" + str(c.pending())
+        elif e.kind == EV_ERROR:
+            if got_head:
+                return line + "|bodyerr"
+            return "err"
+        else:
+            break
+    if got_head:
+        return line + "|bodyerr"
+    return "err"
+
+
+def read_table(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    text: str = fs.read_text(path)
+    for line0 in text.split("\n"):
+        line: str = line0
+        if line.endswith("\r"):
+            line = line[0:len(line) - 1]
+        if len(line) == 0:
+            continue
+        p: list[str] = line.split("\t")
+        if len(p) >= 2:
+            out[p[0]] = p[1]
+    return out
+
+
+def category(r: str) -> str:
+    if r.startswith("ok"):
+        return "ok"
+    if r.startswith("partial"):
+        return "partial"
+    return "err"
+
+
+def main() -> int:
+    base: str = "tests/golden/"
+    cases: dict[str, str] = {}
+    kinds: dict[str, str] = {}
+    order: list[str] = []
+    for line in fs.read_text(base + "cases.tsv").split("\n"):
+        if len(line) == 0:
+            continue
+        p: list[str] = line.split("\t")
+        order.append(p[0])
+        kinds[p[0]] = p[1]
+        if len(p) > 2:
+            cases[p[0]] = p[2]
+        else:
+            cases[p[0]] = ""
+    httparse: dict[str, str] = read_table(base + "httparse.tsv")
+    go: dict[str, str] = read_table(base + "go.tsv")
+    div_http: dict[str, str] = {}
+    div_go: dict[str, str] = {}
+    for line2 in fs.read_text(base + "divergence.tsv").split("\n"):
+        if len(line2) < 3 or line2.startswith("#"):
+            continue
+        q: list[str] = line2.split("\t")
+        if q[1] == "httparse" or q[1] == "both":
+            div_http[q[0]] = q[2]
+        if q[1] == "go" or q[1] == "both":
+            div_go[q[0]] = q[2]
+    failures: int = 0
+    checked: int = 0
+    diverged: int = 0
+    for name in order:
+        data: list[int] = unhex(cases[name])
+        kind: str = kinds[name]
+        # --- httparse: head level
+        mine: str = ours_head(kind, data)
+        ref: str = httparse[name]
+        same: bool = mine == ref
+        if not same and category(mine) == category(ref) and category(ref) != "ok":
+            same = True
+        checked += 1
+        if name in div_http:
+            diverged += 1
+            if same:
+                print("STALE httparse divergence: " + name)
+                failures += 1
+        elif not same:
+            print("MISMATCH httparse " + name)
+            print("  ours:     " + mine)
+            print("  httparse: " + ref)
+            failures += 1
+        # --- Go: connection level (kind resp is not covered by the server)
+        if kind == "resp":
+            gmine: str = ours_head("resp", data)
+            gref: str = go[name]
+            # Go sorts headers; compare status, reason, version and size only
+            gsame: bool = category(gmine) == category(gref) or (category(gmine) == "partial" and category(gref) == "err")
+            if gsame and category(gref) == "ok":
+                a: list[str] = gmine.split("|")
+                b: list[str] = gref.split("|")
+                gsame = a[1] == b[1] and a[2] == b[2] and a[3] == b[3] and a[4] == b[4]
+            checked += 1
+            if name in div_go:
+                diverged += 1
+                if gsame:
+                    print("STALE go divergence: " + name)
+                    failures += 1
+            elif not gsame:
+                print("MISMATCH go " + name)
+                print("  ours: " + gmine)
+                print("  go:   " + gref)
+                failures += 1
+            continue
+        gmine2: str = ours_conn(kind, data)
+        gref2: str = go[name]
+        gsame2: bool = gmine2 == gref2
+        checked += 1
+        if name in div_go:
+            diverged += 1
+            if gsame2:
+                print("STALE go divergence: " + name)
+                failures += 1
+        elif not gsame2:
+            print("MISMATCH go " + name)
+            print("  ours: " + gmine2)
+            print("  go:   " + gref2)
+            failures += 1
+    print("golden: " + str(checked) + " comparisons, " + str(diverged) + " documented divergences, " + str(failures) + " failures")
+    if failures > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())

@@ -8,13 +8,59 @@ wire parser independent from socket lifecycle.
 import net
 from tigr_http.router import Router
 from tigr_http.wire import HttpRequest, HttpResponse, parse_request, parse_response, serialize_response
+from tigr_http.oneshot import P_PARTIAL, Parsed, parse_request_bytes, parse_response_bytes
+from tigr_http.message import Limits
+from tigr_http.stream import socket_accept
+from tigr_http._bytes import append_bytes, decode_all, utf8
+
+
+def _path_only(target: str) -> str:
+    """The target without query string and fragment (the router matches paths)."""
+    q: int = target.find("?")
+    if q >= 0:
+        return target[0:q]
+    h: int = target.find("#")
+    if h >= 0:
+        return target[0:h]
+    return target
+
+
+def _recv_size(n: int) -> int:
+    if n > 4096:
+        return 4096
+    return n
+
+
+def _read_message(sock: int, max_bytes: int, is_request: bool) -> str:
+    """Read from ``sock`` until one whole message arrived, the peer closed, or
+    ``max_bytes`` bytes were read; returns the text received."""
+    buf: list[int] = []
+    lim: Limits = Limits()
+    lim.max_head_bytes = max_bytes
+    lim.max_body_bytes = max_bytes
+    while len(buf) <= max_bytes:
+        chunk: str = net.recv(sock, _recv_size(max_bytes - len(buf) + 1))
+        if chunk == "":
+            return decode_all(buf)
+        append_bytes(buf, utf8(chunk))
+        state: int = 1
+        if is_request:
+            p: Parsed = parse_request_bytes(buf, lim)
+            state = p.state
+        else:
+            p2: Parsed = parse_response_bytes(buf, lim, False, False)
+            state = p2.state
+        if state != P_PARTIAL:
+            return decode_all(buf)
+    return decode_all(buf)
 
 
 def receive_request(sock: int, max_bytes: int = 1048576) -> HttpRequest:
-    """Read one request from a connected socket; empty method means invalid."""
+    """Read one whole request from a connected socket (several receives if it is
+    split); empty method means invalid or incomplete."""
     if max_bytes < 1:
         return parse_request("", max_bytes)
-    return parse_request(net.recv(sock, max_bytes), max_bytes)
+    return parse_request(_read_message(sock, max_bytes, True), max_bytes)
 
 
 def send_response(sock: int, response: HttpResponse, max_bytes: int = 1048576) -> int:
@@ -43,7 +89,7 @@ def request_once(host: str, port: int, request: str, max_bytes: int = 1048576) -
     if sent < 0:
         net.close(sock)
         return HttpResponse(0, "", {}, "")
-    raw: str = net.recv(sock, max_bytes)
+    raw: str = _read_message(sock, max_bytes, False)
     net.close(sock)
     return parse_response(raw, max_bytes)
 
@@ -54,7 +100,7 @@ def serve_once(listener: int, response: HttpResponse, max_bytes: int = 1048576) 
     The listener remains owned by the caller. No background task or unbounded
     loop is created; callers choose concurrency and cancellation explicitly.
     """
-    client: int = net.tcp_accept(listener)
+    client: int = socket_accept(listener)
     if client < 0:
         return -1
     inbound: HttpRequest = receive_request(client, max_bytes)
@@ -68,14 +114,14 @@ def serve_once(listener: int, response: HttpResponse, max_bytes: int = 1048576) 
 
 def serve_routed_once(listener: int, router: Router, responses: dict[int, HttpResponse], max_bytes: int = 1048576) -> int:
     """Route one request to a pre-built response table, then close the client."""
-    client: int = net.tcp_accept(listener)
+    client: int = socket_accept(listener)
     if client < 0:
         return -1
     inbound: HttpRequest = receive_request(client, max_bytes)
     if inbound.method == "":
         net.close(client)
         return -1
-    match = router.resolve(inbound.method, inbound.target)
+    match = router.resolve(inbound.method, _path_only(inbound.target))
     response: HttpResponse
     if match.status == 200 and match.handler_id in responses:
         response = responses[match.handler_id]
@@ -99,14 +145,14 @@ def serve_routed_n(listener: int, router: Router, responses: dict[int, HttpRespo
         return 0
     served: int = 0
     for _ in range(max_requests):
-        client: int = net.tcp_accept(listener)
+        client: int = socket_accept(listener)
         if client < 0:
             return -1
         inbound: HttpRequest = receive_request(client, max_bytes)
         if inbound.method == "":
             net.close(client)
             return -1
-        match = router.resolve(inbound.method, inbound.target)
+        match = router.resolve(inbound.method, _path_only(inbound.target))
         response: HttpResponse
         if match.status == 200 and match.handler_id in responses:
             response = responses[match.handler_id]

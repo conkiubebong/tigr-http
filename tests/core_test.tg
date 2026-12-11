@@ -1,0 +1,412 @@
+"""Core tests: sans-IO parsing, chunking, keep-alive, pipelining, limits, handlers.
+
+Run from the repository root:  daomai run --path . tests/core_test.tg
+"""
+
+import sys
+from tigr_http.headers import Headers, canonical_key
+from tigr_http.message import Limits, Request, Response, text_response
+from tigr_http.conn import (
+    ClientConn,
+    Event,
+    ServerConn,
+    EV_CLOSED,
+    EV_DATA,
+    EV_END,
+    EV_ERROR,
+    EV_HEAD,
+    EV_INFO,
+    EV_NEED_DATA,
+    EV_PAUSED,
+)
+from tigr_http.oneshot import P_ERROR, P_OK, P_PARTIAL, Parsed, parse_request_bytes, parse_response_bytes
+from tigr_http.serialize import encode_chunk, encode_chunked_body, encode_last_chunk, request_to_bytes, response_to_bytes
+from tigr_http.pull import PullSession
+from tigr_http.client import ClientSession, Target, split_url
+from tigr_http.wire import HttpRequest, HttpResponse, build_request, parse_request, parse_response, serialize_response
+from tigr_http._bytes import decode_all, utf8
+
+counts: list[int] = [0, 0]
+
+
+def check(cond: bool, what: str) -> None:
+    counts[0] = counts[0] + 1
+    if not cond:
+        counts[1] = counts[1] + 1
+        print("FAIL: " + what)
+
+
+def bytes_of(text: str) -> list[int]:
+    return utf8(text)
+
+
+def lim() -> Limits:
+    return Limits()
+
+
+# ------------------------------------------------------------- headers ---
+
+def test_headers() -> None:
+    check(canonical_key("content-type") == "Content-Type", "canonical content-type")
+    check(canonical_key("CONTENT-LENGTH") == "Content-Length", "canonical upper")
+    check(canonical_key("x-forwarded-for") == "X-Forwarded-For", "canonical x-")
+    check(canonical_key("a b") == "a b", "canonical keeps invalid names")
+    check(canonical_key("") == "", "canonical empty")
+    h: Headers = Headers()
+    h.add("Set-Cookie", "a=1")
+    h.add("set-cookie", "b=2")
+    h.add("Cookie", "x=1")
+    h.add("COOKIE", "y=2")
+    check(h.count("SET-COOKIE") == 2, "repeated names count")
+    check(h.get("set-cookie") == "a=1", "get first")
+    check(h.joined("cookie") == "x=1; y=2", "cookie joined with semicolon")
+    check(h.joined("set-cookie") == "a=1, b=2", "other joined with comma")
+    h.set("Cookie", "z=3")
+    check(h.count("cookie") == 1 and h.get("cookie") == "z=3", "set replaces all")
+    h.add("Connection", "keep-alive, Upgrade")
+    check(h.has_token("connection", "upgrade"), "has_token ignores case and list")
+    check(not h.has_token("connection", "close"), "has_token negative")
+
+
+# ----------------------------------------------------------- one-shot ---
+
+def test_oneshot_requests() -> None:
+    p: Parsed = parse_request_bytes(bytes_of("POST /a?b=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\na\r\n\r\n"), lim())
+    check(p.state == P_OK and decode_all(p.request.body) == "a\r\n\r\n", "body may contain a blank line")
+    p = parse_request_bytes(bytes_of("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\ncafé"), lim())
+    check(p.state == P_OK and p.consumed == len(bytes_of("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\ncaf")) + 1, "length counts bytes, not characters (cut inside a character)")
+    p = parse_request_bytes(bytes_of("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\ncafé"), lim())
+    check(p.state == P_OK and len(p.request.body) == 5, "length counts bytes, not characters (ok)")
+    p = parse_request_bytes(bytes_of("GET / HTTP/1.1\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"), lim())
+    check(p.state == P_OK and p.request.headers.count("cookie") == 2, "repeated header names accepted")
+    bin: list[int] = [80, 79, 83, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 52, 13, 10, 13, 10, 0, 255, 128, 13]
+    p = parse_request_bytes(bin, lim())
+    check(p.state == P_OK and len(p.request.body) == 4 and p.request.body[1] == 255 and p.request.body[0] == 0, "binary body kept exactly")
+    p = parse_request_bytes(bytes_of("GET /x HTTP/1.1\r\nHost: h\r\n\r\nGET /y HTTP/1.1\r\n\r\n"), lim())
+    check(p.state == P_OK and p.consumed == 28, "consumed stops after the first message")
+
+
+def test_limits() -> None:
+    l: Limits = Limits()
+    l.max_head_bytes = 64
+    p: Parsed = parse_request_bytes(bytes_of("GET / HTTP/1.1\r\nX: " + "a" * 100 + "\r\n\r\n"), l)
+    check(p.state == P_ERROR and p.status == 431, "head too large is 431")
+    p = parse_request_bytes(bytes_of("GET / HTTP/1.1\r\nX: " + "a" * 100), l)
+    check(p.state == P_ERROR and p.status == 431, "unterminated oversized head is 431 before the blank line")
+    l2: Limits = Limits()
+    l2.max_body_bytes = 10
+    p = parse_request_bytes(bytes_of("POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\n"), l2)
+    check(p.state == P_ERROR and p.status == 413, "declared body above the limit is 413")
+    p = parse_request_bytes(bytes_of("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n6\r\nabcdef\r\n0\r\n\r\n"), l2)
+    check(p.state == P_ERROR and p.status == 413, "chunked body above the limit is 413")
+    l3: Limits = Limits()
+    l3.max_line_bytes = 20
+    p = parse_request_bytes(bytes_of("GET /" + "a" * 40 + " HTTP/1.1\r\n\r\n"), l3)
+    check(p.state == P_ERROR and p.status == 414, "request line too long is 414")
+    l4: Limits = Limits()
+    l4.max_headers = 2
+    p = parse_request_bytes(bytes_of("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n"), l4)
+    check(p.state == P_ERROR and p.status == 431, "too many headers is 431")
+    p = parse_request_bytes(bytes_of("GET / HTTP/2.0\r\n\r\n"), lim())
+    check(p.state == P_ERROR and p.status == 505, "unsupported version is 505")
+    p = parse_request_bytes(bytes_of("POST / HTTP/1.1\r\nTransfer-Encoding: foo, chunked\r\n\r\n"), lim())
+    check(p.state == P_ERROR and p.status == 501, "unknown transfer coding is 501")
+
+
+def test_responses() -> None:
+    p: Parsed = parse_response_bytes(bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"), lim(), False, True)
+    check(p.state == P_OK and p.response.status == 200 and decode_all(p.response.body) == "hi", "response with length")
+    p = parse_response_bytes(bytes_of("HTTP/1.1 200 OK\r\n\r\nuntil close"), lim(), False, True)
+    check(p.state == P_OK and decode_all(p.response.body) == "until close", "close-delimited body")
+    p = parse_response_bytes(bytes_of("HTTP/1.1 200 OK\r\n\r\nuntil close"), lim(), False, False)
+    check(p.state == P_PARTIAL, "close-delimited body needs eof")
+    p = parse_response_bytes(bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"), lim(), True, True)
+    check(p.state == P_OK and len(p.response.body) == 0, "HEAD response has no body")
+    p = parse_response_bytes(bytes_of("HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n"), lim(), False, True)
+    check(p.state == P_OK and len(p.response.body) == 0, "304 has no body")
+    p = parse_response_bytes(bytes_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-T: 1\r\n\r\n"), lim(), False, True)
+    check(p.state == P_OK and decode_all(p.response.body) == "hi" and p.response.trailers.get("x-t") == "1", "chunked response with trailer")
+
+
+# ------------------------------------------------------------- chunked ---
+
+def test_chunked_incremental() -> None:
+    wire: list[int] = bytes_of("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\nA\r\n0123456789\r\n0\r\nX-A: b\r\n\r\n")
+    c: ServerConn = ServerConn(lim())
+    body: list[int] = []
+    ended: bool = False
+    trailer: str = ""
+    i: int = 0
+    while i < len(wire):
+        c.receive([wire[i]])
+        i += 1
+        while True:
+            e: Event = c.poll()
+            if e.kind == EV_DATA:
+                for b in e.data:
+                    body.append(b)
+            elif e.kind == EV_END:
+                ended = True
+                trailer = e.trailers.get("x-a")
+            elif e.kind == EV_ERROR:
+                check(False, "byte-at-a-time chunked decoding failed: " + e.error)
+                return
+            elif e.kind == EV_HEAD:
+                pass
+            else:
+                break
+    check(ended and decode_all(body) == "hello0123456789" and trailer == "b", "chunked body fed one byte at a time")
+
+
+def test_encode_chunked() -> None:
+    check(decode_all(encode_chunk(bytes_of("abc"))) == "3\r\nabc\r\n", "encode_chunk")
+    check(len(encode_chunk([])) == 0, "empty chunk is nothing")
+    check(decode_all(encode_last_chunk(Headers())) == "0\r\n\r\n", "last chunk")
+    data: list[int] = []
+    i: int = 0
+    while i < 100:
+        data.append(i)
+        i += 1
+    enc: list[int] = encode_chunked_body(data, 30)
+    pre: list[int] = bytes_of("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for b in enc:
+        pre.append(b)
+    p: Parsed = parse_request_bytes(pre, lim())
+    check(p.state == P_OK and len(p.request.body) == 100 and p.request.body[99] == 99, "encode_chunked_body round trip")
+
+
+# --------------------------------------------------------------- server ---
+
+def drain(c: ServerConn) -> int:
+    """Poll until the machine needs data; returns the number of requests ended."""
+    n: int = 0
+    while True:
+        e: Event = c.poll()
+        if e.kind == EV_END:
+            n += 1
+            return n
+        if e.kind == EV_NEED_DATA or e.kind == EV_PAUSED or e.kind == EV_CLOSED or e.kind == EV_ERROR:
+            return n
+
+
+def test_keepalive_and_pipelining() -> None:
+    c: ServerConn = ServerConn(lim())
+    c.receive(bytes_of("GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\nGET /c HTTP/1.1\r\n\r\n"))
+    e: Event = c.poll()
+    check(e.kind == EV_HEAD and e.request.target == "/a", "first pipelined head")
+    e = c.poll()
+    check(e.kind == EV_END, "first request has no body")
+    e = c.poll()
+    check(e.kind == EV_PAUSED, "next request waits for the response")
+    out: list[int] = c.respond(text_response(200, "A"))
+    check(decode_all(out).startswith("HTTP/1.1 200 OK\r\n") and "Content-Length: 1\r\n" in decode_all(out), "response one")
+    check(not c.is_closed(), "keep-alive keeps the connection")
+    e = c.poll()
+    check(e.kind == EV_HEAD and e.request.target == "/b", "second pipelined head")
+    e = c.poll()
+    out = c.respond(text_response(200, "B"))
+    check("Connection: close\r\n" in decode_all(out), "close requested by the client is echoed")
+    check(c.is_closed(), "connection closed after Connection: close")
+    e = c.poll()
+    check(e.kind == EV_CLOSED, "no third request is read")
+    c2: ServerConn = ServerConn(lim())
+    c2.receive(bytes_of("GET / HTTP/1.0\r\n\r\n"))
+    e = c2.poll()
+    e = c2.poll()
+    out = c2.respond(text_response(200, "x"))
+    check(c2.is_closed(), "HTTP/1.0 closes by default")
+    c3: ServerConn = ServerConn(lim())
+    c3.receive(bytes_of("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"))
+    e = c3.poll()
+    e = c3.poll()
+    out = c3.respond(text_response(200, "x"))
+    check(not c3.is_closed() and "Connection: keep-alive\r\n" in decode_all(out), "HTTP/1.0 keep-alive is answered explicitly")
+
+
+def test_head_and_bodyless() -> None:
+    c: ServerConn = ServerConn(lim())
+    c.receive(bytes_of("HEAD / HTTP/1.1\r\n\r\n"))
+    c.poll()
+    c.poll()
+    out: list[int] = c.respond(text_response(200, "hello"))
+    txt: str = decode_all(out)
+    check("Content-Length: 5\r\n" in txt and txt.endswith("\r\n\r\n"), "HEAD keeps the length and drops the body")
+    c = ServerConn(lim())
+    c.receive(bytes_of("GET / HTTP/1.1\r\n\r\n"))
+    c.poll()
+    c.poll()
+    r: Response = Response(204)
+    out = c.respond(r)
+    check("Content-Length" not in decode_all(out), "204 carries no length")
+    c = ServerConn(lim())
+    c.receive(bytes_of("GET / HTTP/1.1\r\n\r\n"))
+    c.poll()
+    c.poll()
+    r = Response(204)
+    r.body = [65]
+    out = c.respond(r)
+    check(decode_all(out).startswith("HTTP/1.1 500"), "a body on 204 is replaced by a 500")
+
+
+def test_bad_response_rejected() -> None:
+    c: ServerConn = ServerConn(lim())
+    c.receive(bytes_of("GET / HTTP/1.1\r\n\r\n"))
+    c.poll()
+    c.poll()
+    r: Response = Response(200)
+    r.headers.add("X-Evil", "a\r\nSet-Cookie: x=1")
+    out: list[int] = c.respond(r)
+    check(decode_all(out).startswith("HTTP/1.1 500") and "Set-Cookie" not in decode_all(out), "header injection is blocked")
+    check(c.is_closed(), "connection closes after an invalid response")
+
+
+def test_pull_session() -> None:
+    s: PullSession = PullSession(lim())
+    out: list[int] = s.feed(bytes_of("POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n"))
+    check(decode_all(out) == "HTTP/1.1 100 Continue\r\n\r\n", "100 Continue sent when the head arrives")
+    check(s.next_request().method == "", "request not complete yet")
+    out = s.feed(bytes_of("abcGET /two HTTP/1.1\r\n\r\n"))
+    r: Request = s.next_request()
+    check(r.method == "POST" and decode_all(r.body) == "abc", "first request ready with its body")
+    check(s.next_request().method == "", "pipelined request waits for the answer")
+    out = s.respond(text_response(201, "ok"))
+    check(decode_all(out).startswith("HTTP/1.1 201 Created"), "answer to the first request")
+    r = s.next_request()
+    check(r.method == "GET" and r.target == "/two", "second pipelined request after the first answer")
+    out = s.respond(text_response(200, "two"))
+    check(not s.closed(), "keep-alive")
+    s2: PullSession = PullSession(lim())
+    out = s2.feed(bytes_of("BAD\r\n\r\n"))
+    check(decode_all(out).startswith("HTTP/1.1 400 Bad Request") and "Connection: close" in decode_all(out), "malformed request answered 400 and closed")
+    check(s2.closed(), "session closed after a parse error")
+    s3: PullSession = PullSession(lim())
+    out = s3.feed(bytes_of("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n"))
+    check(decode_all(out).startswith("HTTP/1.1 400"), "TE with CL is refused")
+    s4: PullSession = PullSession(lim())
+    out = s4.feed(bytes_of("GET / HTTP/1.1\r\nHo"))
+    check(len(out) == 0 and not s4.closed(), "partial head waits")
+    out = s4.feed_eof()
+    check(s4.closed(), "EOF inside a head closes")
+    s5: PullSession = PullSession(lim())
+    s5.feed(bytes_of("POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"))
+    out = s5.feed([])
+    check(s5.closed(), "oversized declared body closes after the 413")
+
+def test_upgrade() -> None:
+    s: PullSession = PullSession(lim())
+    c: ServerConn = s.conn
+    c.receive(bytes_of("GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"))
+    c.receive([129, 0])
+    e: Event = c.poll()
+    check(e.kind == EV_HEAD, "upgrade head")
+    c.poll()
+    r: Response = Response(101)
+    r.headers.add("Upgrade", "websocket")
+    r.headers.add("Connection", "Upgrade")
+    out: list[int] = c.respond(r)
+    check(decode_all(out).startswith("HTTP/1.1 101 Switching Protocols") and "Content-Length" not in decode_all(out), "101 response")
+    rest: list[int] = c.take_buffered()
+    check(len(rest) == 2 and rest[0] == 129, "bytes after the upgrade head stay available")
+
+
+def test_streaming_response() -> None:
+    c: ServerConn = ServerConn(lim())
+    c.receive(bytes_of("GET / HTTP/1.1\r\n\r\n"))
+    c.poll()
+    c.poll()
+    head: list[int] = c.respond_stream_head(Response(200))
+    check("Transfer-Encoding: chunked\r\n" in decode_all(head), "streamed head is chunked")
+    d1: list[int] = c.respond_stream_data(bytes_of("abc"))
+    d2: list[int] = c.respond_stream_end(Headers())
+    check(decode_all(d1) == "3\r\nabc\r\n" and decode_all(d2) == "0\r\n\r\n", "stream pieces")
+    check(not c.is_closed(), "keep-alive after a chunked response")
+    c = ServerConn(lim())
+    c.receive(bytes_of("GET / HTTP/1.0\r\n\r\n"))
+    c.poll()
+    c.poll()
+    head = c.respond_stream_head(Response(200))
+    check("chunked" not in decode_all(head), "HTTP/1.0 never gets chunked")
+    d1 = c.respond_stream_data(bytes_of("abc"))
+    c.respond_stream_end(Headers())
+    check(decode_all(d1) == "abc" and c.is_closed(), "HTTP/1.0 streams until close")
+
+
+# --------------------------------------------------------------- client ---
+
+def test_client() -> None:
+    req: Request = Request("POST", "/p", "HTTP/1.1")
+    req.headers.add("Host", "h")
+    req.body = [0, 255, 10]
+    s: ClientSession = ClientSession(lim())
+    out: list[int] = s.start(req)
+    check(len(out) > 0 and "Content-Length: 3\r\n" in decode_all(out[0:len(out) - 3]), "client request has the byte length")
+    check(out[len(out) - 2] == 255, "client request body bytes")
+    s.feed(bytes_of("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"))
+    check(not s.done(), "response incomplete")
+    s.feed(bytes_of("0\r\n\r\n"))
+    check(s.done() and decode_all(s.response.body) == "abc" and s.response.status == 200, "chunked response read")
+    check(s.reusable(), "connection reusable after keep-alive response")
+    s2: ClientSession = ClientSession(lim())
+    s2.start(req)
+    s2.feed(bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"))
+    s2.feed_eof()
+    check(s2.failed() and s2.error == "truncated-body", "truncated body is an error")
+    s3: ClientSession = ClientSession(lim())
+    s3.start(req)
+    s3.feed(bytes_of("HTTP/1.0 200 OK\r\n\r\nabc"))
+    s3.feed_eof()
+    check(s3.done() and decode_all(s3.response.body) == "abc" and not s3.reusable(), "close-delimited response")
+    s4: ClientSession = ClientSession(lim())
+    bad: Request = Request("GET", "/a b", "HTTP/1.1")
+    check(len(s4.start(bad)) == 0 and s4.failed(), "invalid request refused")
+    t: Target = split_url("http://example.com:8080/a/b?c=d#f")
+    check(t.ok and t.host == "example.com" and t.port == 8080 and t.path == "/a/b?c=d" and t.authority() == "example.com:8080", "split_url")
+    t = split_url("http://[::1]/x")
+    check(t.ok and t.host == "::1" and t.authority() == "[::1]", "split_url ipv6")
+    t = split_url("http://h?q=1")
+    check(t.ok and t.path == "/?q=1", "split_url empty path with query")
+    check(not split_url("ftp://h/").ok and not split_url("http:///x").ok and not split_url("http://h:99999/").ok, "split_url rejects")
+
+
+# --------------------------------------------------------------- legacy ---
+
+def test_legacy_wire() -> None:
+    r: HttpRequest = parse_request("POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nCookie: a=1\r\nCookie: b=2\r\n\r\ncafé")
+    check(r.method == "POST" and r.body == "café" and len(r.body_bytes) == 5, "legacy parse counts bytes")
+    r = parse_request("POST /x HTTP/1.1\r\nContent-Length: 6\r\nCookie: a=1\r\nCookie: b=2\r\n\r\ncafé")
+    check(r.method == "", "a length of 6 for a 5 byte body is incomplete")
+    r = parse_request("POST /x HTTP/1.1\r\nContent-Length: 5\r\nCookie: a=1\r\nCookie: b=2\r\n\r\ncafé")
+    check(r.method == "POST" and r.headers["cookie"] == "a=1; b=2", "legacy dict joins repeated cookies")
+    r = parse_request("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n\r\n\r\n")
+    check(r.method == "POST" and r.body == "\r\n\r\n", "legacy body with blank lines")
+    w: str = build_request("POST", "/p", "h", {}, "é")
+    check("content-length: 2\r\n" in w, "build_request counts bytes")
+    resp: HttpResponse = HttpResponse(200, "", {}, "é")
+    wire: str = serialize_response(resp)
+    check(wire.startswith("HTTP/1.1 200 OK\r\n") and "content-length: 2\r\n" in wire, "serialize_response counts bytes and fills the reason")
+    pr: HttpResponse = parse_response(wire)
+    check(pr.status == 200 and pr.body == "é", "legacy response round trip")
+
+
+def main() -> int:
+    test_headers()
+    test_oneshot_requests()
+    test_limits()
+    test_responses()
+    test_chunked_incremental()
+    test_encode_chunked()
+    test_keepalive_and_pipelining()
+    test_head_and_bodyless()
+    test_bad_response_rejected()
+    test_pull_session()
+    test_upgrade()
+    test_streaming_response()
+    test_client()
+    test_legacy_wire()
+    print("core: " + str(counts[0]) + " checks, " + str(counts[1]) + " failures")
+    if counts[1] > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())

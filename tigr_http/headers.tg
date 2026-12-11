@@ -1,0 +1,206 @@
+"""Header fields: an ordered multi-map with case-insensitive names.
+
+A name may repeat (several ``Cookie`` or ``Set-Cookie`` lines are legal) and the
+wire order is kept. Lookups ignore case. ``canonical_key`` follows Go's
+``textproto.CanonicalMIMEHeaderKey``.
+"""
+
+from tigr_http._bytes import ascii_lower, is_token, is_token_byte, lower_key, trim_ows
+
+
+def canonical_key(name: str) -> str:
+    """Canonical form of a header name (``content-TYPE`` -> ``Content-Type``).
+
+    A name with a space or a character that is not a token character is
+    returned unchanged, as Go does.
+    """
+    if len(name) == 0:
+        return name
+    for ch in name:
+        if not is_token_byte(ord(ch)):
+            return name
+    out: list[str] = []
+    upper: bool = True
+    for ch2 in name:
+        c: int = ord(ch2)
+        if upper and c >= 97 and c <= 122:
+            out.append(chr(c - 32))
+        elif (not upper) and c >= 65 and c <= 90:
+            out.append(chr(c + 32))
+        else:
+            out.append(ch2)
+        upper = ch2 == "-"
+    return "".join(out)
+
+
+def valid_field_value(value: str) -> bool:
+    """A field value has no control character except horizontal tab, and no
+    leading or trailing white space (RFC 9110 5.5)."""
+    n: int = len(value)
+    if n == 0:
+        return True
+    for ch in value:
+        c: int = ord(ch)
+        if c == 9:
+            continue
+        if c < 32 or c == 127:
+            return False
+    first: str = value[0]
+    last: str = value[n - 1]
+    return first != " " and first != "\t" and last != " " and last != "\t"
+
+
+class Headers:
+    """Header lines in order. Names keep the case they were added with."""
+
+    names: list[str]
+    keys: list[str]
+    values: list[str]
+
+    def __init__(self) -> None:
+        self.names = []
+        self.keys = []
+        self.values = []
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+    def add(self, name: str, value: str) -> None:
+        """Append a line; an existing line of the same name stays."""
+        self.names.append(name)
+        self.keys.append(lower_key(name))
+        self.values.append(value)
+
+    def has(self, name: str) -> bool:
+        key: str = lower_key(name)
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] == key:
+                return True
+            i += 1
+        return False
+
+    def get(self, name: str) -> str:
+        """First value of ``name``, or an empty string (use ``has`` to tell an
+        empty value from a missing one)."""
+        key: str = lower_key(name)
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] == key:
+                return self.values[i]
+            i += 1
+        return ""
+
+    def get_all(self, name: str) -> list[str]:
+        key: str = lower_key(name)
+        out: list[str] = []
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] == key:
+                out.append(self.values[i])
+            i += 1
+        return out
+
+    def count(self, name: str) -> int:
+        key: str = lower_key(name)
+        n: int = 0
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] == key:
+                n += 1
+            i += 1
+        return n
+
+    def set(self, name: str, value: str) -> None:
+        """Replace every line named ``name`` by one."""
+        self.remove(name)
+        self.add(name, value)
+
+    def remove(self, name: str) -> None:
+        key: str = lower_key(name)
+        n2: list[str] = []
+        k2: list[str] = []
+        v2: list[str] = []
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] != key:
+                n2.append(self.names[i])
+                k2.append(self.keys[i])
+                v2.append(self.values[i])
+            i += 1
+        self.names = n2
+        self.keys = k2
+        self.values = v2
+
+    def joined(self, name: str) -> str:
+        """All values of ``name`` joined by ``, `` (``; `` for ``Cookie``)."""
+        key: str = lower_key(name)
+        sep: str = ", "
+        if key == "cookie":
+            sep = "; "
+        out: str = ""
+        first: bool = True
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] == key:
+                if first:
+                    out = self.values[i]
+                    first = False
+                else:
+                    out = out + sep + self.values[i]
+            i += 1
+        return out
+
+    def has_token(self, name: str, token: str) -> bool:
+        """True when a comma separated value of ``name`` equals ``token``,
+        compared without regard to case (``Connection: keep-alive, Upgrade``)."""
+        want: str = lower_key(token)
+        key: str = lower_key(name)
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] == key:
+                for part in self.values[i].split(","):
+                    if ascii_lower(trim_ows(part)) == want:
+                        return True
+            i += 1
+        return False
+
+    def to_dict(self) -> dict[str, str]:
+        """Lower-case name to joined value, for code that wants a plain dict."""
+        out: dict[str, str] = {}
+        i: int = 0
+        n: int = len(self.keys)
+        while i < n:
+            k: str = self.keys[i]
+            if k in out:
+                sep: str = ", "
+                if k == "cookie":
+                    sep = "; "
+                out[k] = out[k] + sep + self.values[i]
+            else:
+                out[k] = self.values[i]
+            i += 1
+        return out
+    def copy(self) -> Headers:
+        h: Headers = Headers()
+        i: int = 0
+        while i < len(self.names):
+            h.add(self.names[i], self.values[i])
+            i += 1
+        return h
+
+    def valid(self) -> bool:
+        """Every name is a token and every value is a legal field value."""
+        i: int = 0
+        while i < len(self.names):
+            if not is_token(self.names[i]) or not valid_field_value(self.values[i]):
+                return False
+            i += 1
+        return True
+
+
+def headers_from_dict(items: dict[str, str]) -> Headers:
+    h: Headers = Headers()
+    for name in items.keys():
+        h.add(name, items[name])
+    return h

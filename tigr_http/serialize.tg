@@ -1,0 +1,187 @@
+"""Sans-IO HTTP/1.1 serialization: start lines, headers, chunked framing.
+
+Every function validates before it writes. A header name must be a token and a
+value must not contain CR, LF, NUL or other control characters, so a caller
+cannot smuggle a second message through a header (response splitting).
+"""
+
+from tigr_http.headers import Headers, valid_field_value
+from tigr_http.message import Request, Response, reason_phrase, status_allows_body, is_token_method
+from tigr_http._bytes import append_text, append_bytes, hex_lower, is_token, utf8
+
+
+def _append_headers(out: list[int], headers: Headers) -> None:
+    i: int = 0
+    while i < len(headers.names):
+        append_text(out, headers.names[i])
+        out.append(58)
+        out.append(32)
+        append_text(out, headers.values[i])
+        out.append(13)
+        out.append(10)
+        i += 1
+
+
+def check_headers(headers: Headers) -> str:
+    """Empty string when every line is serializable, else the reason."""
+    i: int = 0
+    while i < len(headers.names):
+        if not is_token(headers.names[i]):
+            return "header-name"
+        if not valid_field_value(headers.values[i]):
+            return "header-value"
+        i += 1
+    return ""
+
+
+def check_request(req: Request) -> str:
+    """Empty string when ``req`` can be sent, else the reason."""
+    if not is_token_method(req.method):
+        return "method"
+    t: str = req.target
+    if len(t) == 0:
+        return "target"
+    for ch in t:
+        c: int = ord(ch)
+        if c <= 32 or c == 127:
+            return "target"
+    if req.version != "HTTP/1.1" and req.version != "HTTP/1.0":
+        return "version"
+    return check_headers(req.headers)
+
+
+def check_response(resp: Response) -> str:
+    """Empty string when ``resp`` can be sent, else the reason."""
+    if resp.status < 100 or resp.status > 999:
+        return "status"
+    for ch in resp.reason:
+        c: int = ord(ch)
+        if c == 127 or (c < 32 and c != 9):
+            return "reason"
+    return check_headers(resp.headers)
+
+
+def serialize_request_head(req: Request, content_length: int, chunked: bool) -> list[int]:
+    """Request line and headers, ending with the blank line.
+
+    ``content_length`` >= 0 adds a Content-Length header unless the caller set
+    one; ``chunked`` adds ``Transfer-Encoding: chunked`` instead. A request
+    without a body and a method that does not expect one gets neither.
+    """
+    out: list[int] = []
+    append_text(out, req.method)
+    out.append(32)
+    append_text(out, req.target)
+    out.append(32)
+    append_text(out, req.version)
+    out.append(13)
+    out.append(10)
+    _append_headers(out, req.headers)
+    if chunked and not req.headers.has("transfer-encoding"):
+        append_text(out, "Transfer-Encoding: chunked\r\n")
+    elif content_length >= 0 and not req.headers.has("content-length"):
+        append_text(out, "Content-Length: " + str(content_length) + "\r\n")
+    out.append(13)
+    out.append(10)
+    return out
+
+
+def serialize_response_head(resp: Response, content_length: int, chunked: bool, close: bool) -> list[int]:
+    """Status line and headers, ending with the blank line.
+
+    1xx, 204 and 304 never get a length header. ``close`` adds ``Connection:
+    close`` when the caller did not set a Connection header.
+    """
+    out: list[int] = []
+    append_text(out, "HTTP/1.1 ")
+    append_text(out, str(resp.status))
+    out.append(32)
+    reason: str = resp.reason
+    if reason == "":
+        reason = reason_phrase(resp.status)
+    append_text(out, reason)
+    out.append(13)
+    out.append(10)
+    _append_headers(out, resp.headers)
+    if status_allows_body(resp.status):
+        if chunked:
+            if not resp.headers.has("transfer-encoding"):
+                append_text(out, "Transfer-Encoding: chunked\r\n")
+        elif content_length >= 0 and not resp.headers.has("content-length"):
+            append_text(out, "Content-Length: " + str(content_length) + "\r\n")
+    if close and not resp.headers.has("connection"):
+        append_text(out, "Connection: close\r\n")
+    out.append(13)
+    out.append(10)
+    return out
+
+
+def encode_chunk(data: list[int]) -> list[int]:
+    """One chunk: size in hex, CRLF, data, CRLF. Empty data yields nothing
+    (a zero-size chunk would end the body; use ``encode_last_chunk``)."""
+    out: list[int] = []
+    if len(data) == 0:
+        return out
+    append_text(out, hex_lower(len(data)))
+    out.append(13)
+    out.append(10)
+    append_bytes(out, data)
+    out.append(13)
+    out.append(10)
+    return out
+
+
+def encode_last_chunk(trailers: Headers) -> list[int]:
+    """The zero-size chunk, optional trailer fields and the final CRLF."""
+    out: list[int] = []
+    append_text(out, "0\r\n")
+    _append_headers(out, trailers)
+    out.append(13)
+    out.append(10)
+    return out
+
+
+def encode_chunked_body(data: list[int], chunk_size: int = 8192) -> list[int]:
+    """The whole of ``data`` as chunks of at most ``chunk_size`` bytes, with the
+    terminating chunk."""
+    out: list[int] = []
+    n: int = len(data)
+    i: int = 0
+    step: int = chunk_size
+    if step < 1:
+        step = 8192
+    while i < n:
+        j: int = i + step
+        if j > n:
+            j = n
+        append_text(out, hex_lower(j - i))
+        out.append(13)
+        out.append(10)
+        k: int = i
+        while k < j:
+            out.append(data[k])
+            k += 1
+        out.append(13)
+        out.append(10)
+        i = j
+    append_text(out, "0\r\n\r\n")
+    return out
+
+
+def request_to_bytes(req: Request) -> list[int]:
+    """Head plus body of a request with a known body (Content-Length framing)."""
+    out: list[int] = serialize_request_head(req, len(req.body), False)
+    append_bytes(out, req.body)
+    return out
+
+
+def response_to_bytes(resp: Response) -> list[int]:
+    """Head plus body of a response with a known body (Content-Length framing)."""
+    out: list[int] = serialize_response_head(resp, len(resp.body), False, False)
+    if status_allows_body(resp.status):
+        append_bytes(out, resp.body)
+    return out
+
+
+def text_to_bytes(text: str) -> list[int]:
+    return utf8(text)

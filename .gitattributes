@@ -1,0 +1,3 @@
+tests/golden/*.tsv text eol=lf
+tests/golden/cases.src text eol=lf
+

@@ -1,0 +1,40 @@
+"""Loopback client for tests/run_tests.ps1: talks to net_server.tg."""
+
+import sys
+from tigr_http.message import Limits
+from tigr_http.stream import FetchResult, fetch, post
+from tigr_http._bytes import decode_all, utf8
+
+
+def main() -> int:
+    port: str = sys.argv[len(sys.argv) - 1]
+    base: str = "http://localhost:" + port
+    r: FetchResult = fetch(base + "/hello/tigr", Limits())
+    if not r.ok or r.response.status != 200 or r.response.body_text() != "hello tigr\n":
+        print("GET failed: " + r.error)
+        return 1
+    big: list[int] = []
+    i: int = 0
+    while i < 70000:
+        big.append(97 + i % 26)
+        i += 1
+    r2: FetchResult = post(base + "/echo", "text/plain", big, Limits())
+    if not r2.ok or r2.response.status != 200 or len(r2.response.body) != 70000 or r2.response.body[69999] != big[69999]:
+        print("POST failed: " + r2.error)
+        return 2
+    r3: FetchResult = fetch(base + "/missing", Limits())
+    if not r3.ok or r3.response.status != 404:
+        print("404 failed: " + r3.error)
+        return 3
+    bad: FetchResult = fetch("ftp://x/", Limits())
+    if bad.ok or bad.error != "unsupported-scheme" and bad.error != "bad-url":
+        return 4
+    closed: FetchResult = fetch("http://127.0.0.1:1/", Limits())
+    if closed.ok or closed.error != "connect-failed":
+        print("closed port: " + closed.error)
+        return 5
+    print("net client ok")
+    return 0
+
+
+sys.exit(main())

@@ -1,0 +1,170 @@
+"""Parse one complete message from a byte buffer (no connection state).
+
+Useful for tests, fixtures, proxies that buffer whole messages and for the
+``str`` compatibility layer in ``tigr_http.wire``. A connection that reads from a
+socket should use ``ServerConn`` / ``ClientConn`` instead.
+"""
+
+from tigr_http.headers import Headers
+from tigr_http.message import Limits, Request, Response
+from tigr_http.parser import (
+    COMPLETE,
+    ERROR,
+    PARTIAL,
+    FRAME_CHUNKED,
+    FRAME_LENGTH,
+    FRAME_UNTIL_CLOSE,
+    ChunkDecoder,
+    Framing,
+    Head,
+    parse_request_head,
+    parse_response_head,
+    request_framing,
+    response_framing,
+    skip_empty_lines,
+)
+
+P_OK: int = 1
+P_PARTIAL: int = 0
+P_ERROR: int = 2
+
+
+class Parsed:
+    """Outcome of ``parse_request_bytes`` or ``parse_response_bytes``.
+
+    ``state`` is P_OK, P_PARTIAL (more bytes needed) or P_ERROR. ``consumed`` is
+    the number of bytes the message used; later bytes belong to the next one.
+    On P_ERROR, ``status`` is the HTTP status to answer and ``error`` the rule.
+    """
+
+    state: int
+    error: str
+    status: int
+    consumed: int
+    request: Request
+    response: Response
+
+    def __init__(self) -> None:
+        self.state = P_PARTIAL
+        self.error = ""
+        self.status = 0
+        self.consumed = 0
+        self.request = Request()
+        self.response = Response()
+
+
+def _body(data: list[int], pos: int, fr: Framing, limits: Limits, out: list[int], trailers: Headers, p: Parsed, eof: bool) -> int:
+    """Read the body that starts at ``pos``; returns the position after it or -1
+    (``p.state`` says why)."""
+    if fr.kind == FRAME_LENGTH:
+        if len(data) - pos < fr.length:
+            p.state = P_PARTIAL
+            return -1
+        i: int = pos
+        stop: int = pos + fr.length
+        while i < stop:
+            out.append(data[i])
+            i += 1
+        return stop
+    if fr.kind == FRAME_CHUNKED:
+        dec: ChunkDecoder = ChunkDecoder(limits)
+        end: int = dec.feed(data, pos, len(data))
+        i3: int = 0
+        got: list[int] = dec.take_out()
+        while i3 < len(got):
+            out.append(got[i3])
+            i3 += 1
+        if dec.failed():
+            p.state = P_ERROR
+            p.error = dec.error
+            p.status = dec.http_status
+            return -1
+        if not dec.done():
+            p.state = P_PARTIAL
+            return -1
+        i2: int = 0
+        while i2 < len(dec.trailers.names):
+            trailers.add(dec.trailers.names[i2], dec.trailers.values[i2])
+            i2 += 1
+        return end
+    if fr.kind == FRAME_UNTIL_CLOSE:
+        if not eof:
+            p.state = P_PARTIAL
+            return -1
+        if len(data) - pos > limits.max_body_bytes:
+            p.state = P_ERROR
+            p.error = "body-too-large"
+            p.status = 502
+            return -1
+        j: int = pos
+        while j < len(data):
+            out.append(data[j])
+            j += 1
+        return len(data)
+    return pos
+
+
+def parse_request_bytes(data: list[int], limits: Limits) -> Parsed:
+    """Parse the first request in ``data``, body included."""
+    p: Parsed = Parsed()
+    start: int = skip_empty_lines(data, 0)
+    if start >= len(data):
+        return p
+    head: Head = parse_request_head(data, start, limits)
+    if head.state == PARTIAL:
+        return p
+    if head.state == ERROR:
+        p.state = P_ERROR
+        p.error = head.error
+        p.status = head.http_status
+        return p
+    fr: Framing = request_framing(head.headers, head.minor, limits)
+    if not fr.ok:
+        p.state = P_ERROR
+        p.error = fr.error
+        p.status = fr.http_status
+        return p
+    req: Request = Request(head.method, head.target, "HTTP/1.1")
+    if head.minor == 0:
+        req.version = "HTTP/1.0"
+    req.headers = head.headers
+    end: int = _body(data, head.consumed, fr, limits, req.body, req.trailers, p, False)
+    if end < 0:
+        return p
+    p.state = P_OK
+    p.consumed = end
+    p.request = req
+    return p
+
+
+def parse_response_bytes(data: list[int], limits: Limits, head_request: bool = False, eof: bool = True) -> Parsed:
+    """Parse the first response in ``data``, body included. With ``eof`` true a
+    response without a length ends where ``data`` ends."""
+    p: Parsed = Parsed()
+    if len(data) == 0:
+        return p
+    head: Head = parse_response_head(data, 0, limits)
+    if head.state == PARTIAL:
+        return p
+    if head.state == ERROR:
+        p.state = P_ERROR
+        p.error = head.error
+        p.status = head.http_status
+        return p
+    fr: Framing = response_framing(head.headers, head.minor, head.code, head_request, limits)
+    if not fr.ok:
+        p.state = P_ERROR
+        p.error = fr.error
+        p.status = fr.http_status
+        return p
+    resp: Response = Response(head.code, head.reason)
+    resp.headers = head.headers
+    if head.minor == 0:
+        resp.version = "HTTP/1.0"
+    end: int = _body(data, head.consumed, fr, limits, resp.body, resp.trailers, p, eof)
+    if end < 0:
+        return p
+    p.state = P_OK
+    p.consumed = end
+    p.response = resp
+    return p

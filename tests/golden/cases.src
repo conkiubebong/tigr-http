@@ -1,0 +1,120 @@
+# name|kind|text   kinds: req (request head only), msg (request with body), resp (response head)
+# escapes: \r \n \t \0 \xNN  and {rep:COUNT:TEXT}
+req_simple|req|GET / HTTP/1.1\r\nHost: example.com\r\n\r\n
+req_http10|req|GET /a HTTP/1.0\r\n\r\n
+req_no_headers|req|GET / HTTP/1.1\r\n\r\n
+req_post_headers|req|POST /submit?x=1&y=2 HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n
+req_leading_crlf|req|\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n
+req_leading_two_crlf|req|\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n
+req_bare_lf|req|GET / HTTP/1.1\nHost: h\n\n
+req_mixed_eol|req|GET / HTTP/1.1\r\nHost: h\nAccept: */*\r\n\r\n
+req_ows_tab|req|GET / HTTP/1.1\r\nHost:\t h \t\r\nX:  v  \r\n\r\n
+req_empty_value|req|GET / HTTP/1.1\r\nHost: h\r\nX-Empty:\r\n\r\n
+req_empty_value_spaces|req|GET / HTTP/1.1\r\nX-Empty:   \r\n\r\n
+req_repeated|req|GET / HTTP/1.1\r\nCookie: a=1\r\nCookie: b=2\r\nAccept: a\r\nAccept: b\r\n\r\n
+req_case_names|req|GET / HTTP/1.1\r\nhOsT: h\r\nCONTENT-length: 0\r\n\r\n
+req_value_colon|req|GET / HTTP/1.1\r\nReferer: http://a:80/b\r\n\r\n
+req_obs_fold|req|GET / HTTP/1.1\r\nX: a\r\n b\r\n\r\n
+req_space_before_colon|req|GET / HTTP/1.1\r\nHost : h\r\n\r\n
+req_no_colon|req|GET / HTTP/1.1\r\nHost\r\n\r\n
+req_empty_name|req|GET / HTTP/1.1\r\n: v\r\n\r\n
+req_nul_value|req|GET / HTTP/1.1\r\nX: a\0b\r\n\r\n
+req_bare_cr_value|req|GET / HTTP/1.1\r\nX: a\rb\r\n\r\n
+req_del_value|req|GET / HTTP/1.1\r\nX: a\x7fb\r\n\r\n
+req_ctl_value|req|GET / HTTP/1.1\r\nX: a\x01b\r\n\r\n
+req_tab_in_value|req|GET / HTTP/1.1\r\nX: a\tb\r\n\r\n
+req_bad_name_char|req|GET / HTTP/1.1\r\nX(Y: v\r\n\r\n
+req_bad_name_at|req|GET / HTTP/1.1\r\nX@Y: v\r\n\r\n
+req_bad_method_char|req|G(T / HTTP/1.1\r\n\r\n
+req_lower_method|req|get / HTTP/1.1\r\n\r\n
+req_custom_method|req|PURGE /x HTTP/1.1\r\n\r\n
+req_double_space|req|GET  / HTTP/1.1\r\n\r\n
+req_double_space2|req|GET /  HTTP/1.1\r\n\r\n
+req_missing_version|req|GET /\r\n\r\n
+req_missing_target|req|GET HTTP/1.1\r\n\r\n
+req_empty_line_first_only|req|\r\n
+req_http12|req|GET / HTTP/1.2\r\n\r\n
+req_http20|req|GET / HTTP/2.0\r\n\r\n
+req_http09|req|GET / HTTP/0.9\r\n\r\n
+req_http_short|req|GET / HTTP/1.\r\n\r\n
+req_http_lower|req|GET / http/1.1\r\n\r\n
+req_http_trailing_space|req|GET / HTTP/1.1 \r\n\r\n
+req_target_non_ascii|req|GET /caf\xc3\xa9 HTTP/1.1\r\n\r\n
+req_target_tab|req|GET /a\tb HTTP/1.1\r\n\r\n
+req_target_ctl|req|GET /a\x01b HTTP/1.1\r\n\r\n
+req_target_absolute|req|GET http://example.com/p?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n
+req_target_star|req|OPTIONS * HTTP/1.1\r\n\r\n
+req_target_authority|req|CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n
+req_value_utf8|req|GET / HTTP/1.1\r\nX: caf\xc3\xa9\r\n\r\n
+req_value_latin1|req|GET / HTTP/1.1\r\nX: caf\xe9\r\n\r\n
+req_name_non_ascii|req|GET / HTTP/1.1\r\nX\xc3\xa9: v\r\n\r\n
+req_100_headers|req|GET / HTTP/1.1\r\n{rep:100:X: 1\r\n}\r\n
+req_101_headers|req|GET / HTTP/1.1\r\n{rep:101:X: 1\r\n}\r\n
+req_long_value|req|GET / HTTP/1.1\r\nX: {rep:8000:a}\r\n\r\n
+req_incomplete_noblank|req|GET / HTTP/1.1\r\nHost: h\r\n
+req_incomplete_partial_line|req|GET / HTTP/1.1\r\nHost: h
+req_incomplete_request_line|req|GET / HT
+req_incomplete_cr|req|GET / HTTP/1.1\r\nHost: h\r\n\r
+req_empty|req|
+req_only_crlf_garbage|req|\x16\x03\x01\x02\x00\r\n\r\n
+req_http_in_target|req|GET /HTTP/1.1 HTTP/1.1\r\n\r\n
+req_header_lf_cr|req|GET / HTTP/1.1\r\nX: a\n\r\n
+req_expect|req|POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n
+msg_cl_ok|msg|POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello
+msg_cl_zero|msg|POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n
+msg_cl_short|msg|POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nhello
+msg_cl_extra_pipelined|msg|POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nhiGET /n HTTP/1.1\r\n\r\n
+msg_cl_negative|msg|POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\nx
+msg_cl_plus|msg|POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\nx
+msg_cl_hex|msg|POST / HTTP/1.1\r\nContent-Length: 0x1\r\n\r\nx
+msg_cl_space_inside|msg|POST / HTTP/1.1\r\nContent-Length: 1 2\r\n\r\nxx
+msg_cl_empty|msg|POST / HTTP/1.1\r\nContent-Length:\r\n\r\n
+msg_cl_alpha|msg|POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n
+msg_cl_overflow|msg|POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n
+msg_cl_leading_zero|msg|POST / HTTP/1.1\r\nContent-Length: 0003\r\n\r\nabc
+msg_cl_repeated_equal|msg|POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc
+msg_cl_repeated_diff|msg|POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd
+msg_cl_list_equal|msg|POST / HTTP/1.1\r\nContent-Length: 3, 3\r\n\r\nabc
+msg_cl_list_diff|msg|POST / HTTP/1.1\r\nContent-Length: 3, 4\r\n\r\nabcd
+msg_body_blank_line|msg|POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\na\r\n\r\nb\r\n\r\n
+msg_body_binary|msg|POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\n\0\x01\xff\x80\r\n
+msg_body_utf8_bytes|msg|POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\ncaf\xc3\xa9x
+msg_chunked_ok|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n
+msg_chunked_ext|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3;name=value\r\nabc\r\n0\r\n\r\n
+msg_chunked_trailer|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\r\n3\r\nabc\r\n0\r\nX-T: v\r\n\r\n
+msg_chunked_upper_hex|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n
+msg_chunked_bad_hex|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\nabc\r\n0\r\n\r\n
+msg_chunked_empty_size|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\r\nabc\r\n0\r\n\r\n
+msg_chunked_size_overflow|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffff\r\nabc\r\n0\r\n\r\n
+msg_chunked_missing_crlf|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n
+msg_chunked_truncated|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel
+msg_chunked_no_last|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n
+msg_chunked_bare_lf|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\nabc\n0\n\n
+msg_chunked_case|msg|POST / HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n
+msg_te_and_cl|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\n\r\n
+msg_te_unknown|msg|POST / HTTP/1.1\r\nTransfer-Encoding: foo\r\n\r\nabc
+msg_te_gzip_chunked|msg|POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n
+msg_te_chunked_gzip|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n3\r\nabc\r\n0\r\n\r\n
+msg_te_chunked_twice|msg|POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n
+msg_te_http10|msg|POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n
+msg_get_with_body_no_cl|msg|GET / HTTP/1.1\r\n\r\nabc
+msg_two_pipelined|msg|GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n
+resp_simple|resp|HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n
+resp_no_reason|resp|HTTP/1.1 200 \r\n\r\n
+resp_no_reason_no_space|resp|HTTP/1.1 200\r\n\r\n
+resp_http10|resp|HTTP/1.0 404 Not Found\r\n\r\n
+resp_reason_spaces|resp|HTTP/1.1 500 Internal Server Error\r\n\r\n
+resp_status_two_digits|resp|HTTP/1.1 20 OK\r\n\r\n
+resp_status_four_digits|resp|HTTP/1.1 2000 OK\r\n\r\n
+resp_status_alpha|resp|HTTP/1.1 2x0 OK\r\n\r\n
+resp_status_099|resp|HTTP/1.1 099 Low\r\n\r\n
+resp_status_999|resp|HTTP/1.1 999 High\r\n\r\n
+resp_double_space|resp|HTTP/1.1  200 OK\r\n\r\n
+resp_http12|resp|HTTP/1.2 200 OK\r\n\r\n
+resp_repeated_headers|resp|HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n
+resp_obs_fold|resp|HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\r\n
+resp_bad_reason_ctl|resp|HTTP/1.1 200 O\x01K\r\n\r\n
+resp_reason_utf8|resp|HTTP/1.1 200 caf\xc3\xa9\r\n\r\n
+resp_continue|resp|HTTP/1.1 100 Continue\r\n\r\n
+resp_incomplete|resp|HTTP/1.1 200 OK\r\nX: a\r\n
+resp_bare_lf|resp|HTTP/1.1 200 OK\nX: a\n\n

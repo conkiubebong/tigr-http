@@ -1,20 +1,22 @@
 {
-  "name": "tigr-http",
-  "description": "Native HTTP routing, bounded HTTP/1.x wire handling, JSON response composition and explicit one-request transport lifecycles.",
-  "imports": [
-    "tigr_http"
-  ],
-  "verified_targets": [
-    "windows-x64",
-    "linux-x64"
-  ],
-  "latest": "v0.1.22",
-  "versions": {
-    "v0.1.22": {
-      "url": "https://github.com/conkiubebong/tigr-http/releases/download/v0.1.22/tigr-http-v0.1.22.zip",
-      "sha256": "7da690d71680d7b31bbbeed4c13e412d7aaabb18eedcfaea9ab0700fff99c66c",
-      "date": "2026-12-11",
-      "dependencies": {}
-    }
-  }
+    "name":  "tigr-http",
+    "description":  "HTTP/1.1 for Tigr: sans-IO parser and serializer with byte bodies, chunked encoding, keep-alive and pipelining, limits, routing, handlers and middleware, a small client and thin socket adapters.",
+    "imports":  [
+                    "tigr_http"
+                ],
+    "verified_targets":  [
+                             "windows-x64",
+                             "linux-x64"
+                         ],
+    "latest":  "v0.1.22",
+    "versions":  {
+                     "v0.1.22":  {
+                                     "url":  "https://github.com/conkiubebong/tigr-http/releases/download/v0.1.22/tigr-http-v0.1.22.zip",
+                                     "sha256":  "7da690d71680d7b31bbbeed4c13e412d7aaabb18eedcfaea9ab0700fff99c66c",
+                                     "date":  "2026-12-11",
+                                     "dependencies":  {
+
+                                                      }
+                                 }
+                 }
 }

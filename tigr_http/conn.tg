@@ -1,0 +1,586 @@
+"""Sans-IO HTTP/1.1 connection state machines (server and client side).
+
+A connection object owns no socket and no clock. The caller feeds it the bytes
+it read (``receive``), tells it when the peer closed (``receive_eof``), asks
+what happened (``poll``) and writes the bytes it returns from ``respond`` or
+``send_request``. The same object works over a socket, a TLS stream, a file or a
+test buffer.
+
+Keep-alive and pipelining follow RFC 9112 9.3 and 9.6. The server reads the next
+request of a pipelined batch only after the response to the previous one was
+produced, so responses leave in request order and a handler never overlaps with
+the next one. Bytes already received stay buffered until then.
+"""
+
+from tigr_http.headers import Headers
+from tigr_http.message import Limits, Request, Response, status_allows_body, reason_phrase
+from tigr_http.parser import (
+    COMPLETE,
+    ERROR,
+    PARTIAL,
+    FRAME_CHUNKED,
+    FRAME_LENGTH,
+    FRAME_NONE,
+    FRAME_UNTIL_CLOSE,
+    ChunkDecoder,
+    Framing,
+    Head,
+    parse_request_head,
+    parse_response_head,
+    request_framing,
+    response_framing,
+    skip_empty_lines,
+)
+from tigr_http.serialize import (
+    check_request,
+    check_response,
+    encode_chunk,
+    encode_last_chunk,
+    serialize_request_head,
+    serialize_response_head,
+)
+from tigr_http._bytes import append_bytes, append_text, utf8
+
+EV_NEED_DATA: int = 0
+EV_HEAD: int = 1
+EV_DATA: int = 2
+EV_END: int = 3
+EV_ERROR: int = 4
+EV_CLOSED: int = 5
+EV_PAUSED: int = 6
+EV_INFO: int = 7
+
+PH_HEAD: int = 0
+PH_BODY: int = 1
+PH_RESPOND: int = 2
+PH_CLOSED: int = 3
+PH_UPGRADED: int = 4
+PH_STREAMING: int = 5
+
+
+class Event:
+    """One thing ``poll`` found out.
+
+    ``kind`` is one of the ``EV_*`` constants. HEAD carries ``request`` (server)
+    or ``response`` (client) with an empty body, plus ``expect_continue``.
+    DATA carries body bytes in ``data``. END carries trailers in ``trailers``.
+    ERROR carries ``status`` (the code to answer with) and ``error``.
+    """
+
+    kind: int
+    request: Request
+    response: Response
+    data: list[int]
+    trailers: Headers
+    status: int
+    error: str
+    expect_continue: bool
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.request = Request()
+        self.response = Response()
+        self.data = []
+        self.trailers = Headers()
+        self.status = 0
+        self.error = ""
+        self.expect_continue = False
+
+
+def _error_event(status: int, error: str) -> Event:
+    e: Event = Event(EV_ERROR)
+    e.status = status
+    e.error = error
+    return e
+
+
+class ServerConn:
+    """Server half of one HTTP/1.x connection."""
+
+    limits: Limits
+    buf: list[int]
+    pos: int
+    eof: bool
+    phase: int
+    framing: Framing
+    decoder: ChunkDecoder
+    left: int
+    keep_alive: bool
+    head_request: bool
+    minor: int
+    close_after: bool
+    served: int
+    body_complete: bool
+    saw_bytes: bool
+
+    def __init__(self, limits: Limits) -> None:
+        self.limits = limits
+        self.buf = []
+        self.pos = 0
+        self.eof = False
+        self.phase = PH_HEAD
+        self.framing = Framing()
+        self.decoder = ChunkDecoder(limits)
+        self.left = 0
+        self.keep_alive = True
+        self.head_request = False
+        self.minor = 1
+        self.close_after = False
+        self.served = 0
+        self.body_complete = True
+        self.saw_bytes = False
+
+    def receive(self, data: list[int]) -> None:
+        """Hand over bytes read from the peer."""
+        if self.pos >= len(self.buf):
+            self.buf = data[0:len(data)]
+            self.pos = 0
+            return
+        if self.pos > 65536 and self.pos * 2 > len(self.buf):
+            rest: list[int] = self.buf[self.pos:]
+            self.buf = rest
+            self.pos = 0
+        append_bytes(self.buf, data)
+
+    def receive_eof(self) -> None:
+        """The peer closed its sending side."""
+        self.eof = True
+
+    def pending(self) -> int:
+        """Bytes received and not yet consumed."""
+        return len(self.buf) - self.pos
+
+    def take_buffered(self) -> list[int]:
+        """Unconsumed bytes, for the next protocol after an upgrade."""
+        rest: list[int] = self.buf[self.pos:]
+        self.buf = []
+        self.pos = 0
+        return rest
+
+    def is_closed(self) -> bool:
+        return self.phase == PH_CLOSED
+
+    def poll(self) -> Event:
+        """Advance the machine by one step and report it."""
+        if self.phase == PH_HEAD:
+            return self._poll_head()
+        if self.phase == PH_BODY:
+            return self._poll_body()
+        if self.phase == PH_CLOSED:
+            return Event(EV_CLOSED)
+        return Event(EV_PAUSED)
+
+    def _close_with_error(self, status: int, error: str) -> Event:
+        self.phase = PH_RESPOND
+        self.close_after = True
+        self.body_complete = False
+        return _error_event(status, error)
+
+    def _poll_head(self) -> Event:
+        start: int = skip_empty_lines(self.buf, self.pos)
+        self.pos = start
+        if start >= len(self.buf):
+            if self.eof:
+                self.phase = PH_CLOSED
+                return Event(EV_CLOSED)
+            return Event(EV_NEED_DATA)
+        head: Head = parse_request_head(self.buf, start, self.limits)
+        if head.state == PARTIAL:
+            if self.eof:
+                self.phase = PH_CLOSED
+                return _error_event(400, "truncated-head")
+            return Event(EV_NEED_DATA)
+        if head.state == ERROR:
+            return self._close_with_error(head.http_status, head.error)
+        fr: Framing = request_framing(head.headers, head.minor, self.limits)
+        if not fr.ok:
+            return self._close_with_error(fr.http_status, fr.error)
+        self.pos = head.consumed
+        self.framing = fr
+        self.minor = head.minor
+        self.keep_alive = fr.keep_alive
+        self.head_request = head.method == "HEAD"
+        self.close_after = not fr.keep_alive
+        ev: Event = Event(EV_HEAD)
+        ev.request = Request(head.method, head.target, "HTTP/1.1")
+        if head.minor == 0:
+            ev.request.version = "HTTP/1.0"
+        ev.request.headers = head.headers
+        ev.expect_continue = fr.expect_continue
+        self.phase = PH_BODY
+        self.body_complete = False
+        self.left = fr.length
+        if fr.kind == FRAME_CHUNKED:
+            self.decoder = ChunkDecoder(self.limits)
+        return ev
+
+    def _poll_body(self) -> Event:
+        kind: int = self.framing.kind
+        if kind == FRAME_NONE:
+            return self._finish_body(Headers())
+        avail: int = len(self.buf) - self.pos
+        if kind == FRAME_LENGTH:
+            if avail == 0:
+                if self.eof:
+                    self.phase = PH_CLOSED
+                    return _error_event(400, "truncated-body")
+                return Event(EV_NEED_DATA)
+            take: int = avail
+            if take > self.left:
+                take = self.left
+            ev: Event = Event(EV_DATA)
+            stop: int = self.pos + take
+            ev.data = self.buf[self.pos:stop]
+            self.pos = stop
+            self.left -= take
+            if self.left == 0:
+                self.framing.kind = FRAME_NONE
+            return ev
+        # chunked
+        self.pos = self.decoder.feed(self.buf, self.pos, len(self.buf))
+        out: list[int] = self.decoder.take_out()
+        if self.decoder.failed():
+            return self._close_with_error(self.decoder.http_status, self.decoder.error)
+        if len(out) > 0:
+            ev2: Event = Event(EV_DATA)
+            ev2.data = out
+            return ev2
+        if self.decoder.done():
+            return self._finish_body(self.decoder.trailers)
+        if self.eof:
+            self.phase = PH_CLOSED
+            return _error_event(400, "truncated-body")
+        return Event(EV_NEED_DATA)
+
+    def _finish_body(self, trailers: Headers) -> Event:
+        self.phase = PH_RESPOND
+        self.body_complete = True
+        ev: Event = Event(EV_END)
+        ev.trailers = trailers
+        return ev
+
+    def interim_continue(self) -> list[int]:
+        """Bytes of ``100 Continue``; send them after a HEAD event with
+        ``expect_continue`` when the request may proceed."""
+        return utf8("HTTP/1.1 100 Continue\r\n\r\n")
+
+    def _finish_response(self, status: int) -> None:
+        self.served += 1
+        if status == 101:
+            self.phase = PH_UPGRADED
+            return
+        if self.close_after or not self.body_complete or self.eof and self.pending() == 0:
+            self.phase = PH_CLOSED
+        else:
+            self.phase = PH_HEAD
+
+    def respond(self, resp: Response) -> list[int]:
+        """Wire bytes of a complete response to the request just read.
+
+        Adds Content-Length (or none for 1xx/204/304) and ``Connection: close``
+        when the connection ends after this response. A HEAD request gets the
+        head only, with the length the body would have had. An invalid response
+        (bad header name, control character in a value, Content-Length that
+        disagrees with the body) is replaced by a 500 and the connection closes.
+        """
+        if self.phase != PH_RESPOND:
+            return []
+        err: str = check_response(resp)
+        if err == "" and resp.headers.has("content-length") and status_allows_body(resp.status):
+            if resp.headers.get("content-length") != str(len(resp.body)):
+                err = "content-length-mismatch"
+        if err == "" and not status_allows_body(resp.status) and len(resp.body) > 0:
+            err = "body-not-allowed"
+        if err != "":
+            bad: Response = Response(500)
+            bad.headers.add("Content-Type", "text/plain; charset=utf-8")
+            bad.body = utf8("invalid response\n")
+            self.close_after = True
+            return self.respond(bad)
+        if resp.status < 200 and resp.status != 101:
+            return self.respond_interim(resp)
+        if resp.status == 101:
+            out101: list[int] = serialize_response_head(resp, -1, False, False)
+            self._finish_response(101)
+            return out101
+        close: bool = self.close_after or not self.keep_alive
+        if not self.body_complete:
+            close = True
+        if self.eof and self.pending() == 0:
+            close = True
+        self.close_after = close
+        head: list[int] = serialize_response_head(resp, len(resp.body), False, close)
+        if self.minor == 0 and not close and not resp.headers.has("connection"):
+            head = self._with_keep_alive(resp)
+        if status_allows_body(resp.status) and not self.head_request:
+            append_bytes(head, resp.body)
+        self._finish_response(resp.status)
+        return head
+
+    def _with_keep_alive(self, resp: Response) -> list[int]:
+        copy: Response = Response(resp.status, resp.reason)
+        copy.headers = resp.headers.copy()
+        copy.headers.add("Connection", "keep-alive")
+        return serialize_response_head(copy, len(resp.body), False, False)
+
+    def respond_interim(self, resp: Response) -> list[int]:
+        """An interim (1xx) response; the final response still follows."""
+        return serialize_response_head(resp, -1, False, False)
+
+    def respond_error(self, status: int, detail: str) -> list[int]:
+        """Answer a parse or limit failure with a short text body and close."""
+        r: Response = Response(status)
+        r.headers.add("Content-Type", "text/plain; charset=utf-8")
+        r.body = utf8(reason_phrase(status) + ": " + detail + "\n")
+        self.close_after = True
+        self.body_complete = False
+        if self.phase != PH_RESPOND:
+            self.phase = PH_RESPOND
+        saved: bool = self.head_request
+        self.head_request = False
+        out: list[int] = self.respond(r)
+        self.head_request = saved
+        return out
+
+    def respond_stream_head(self, resp: Response) -> list[int]:
+        """Start a response whose length is not known. Uses chunked framing for
+        HTTP/1.1 and a close-delimited body for HTTP/1.0. Follow with
+        ``respond_stream_data`` and ``respond_stream_end``."""
+        if self.phase != PH_RESPOND:
+            return []
+        if check_response(resp) != "" or not status_allows_body(resp.status) or self.head_request:
+            return self.respond(resp)
+        if self.minor == 0:
+            self.close_after = True
+            self.phase = PH_STREAMING
+            self.framing.kind = FRAME_UNTIL_CLOSE
+            return serialize_response_head(resp, -1, False, True)
+        if not self.keep_alive or not self.body_complete:
+            self.close_after = True
+        self.phase = PH_STREAMING
+        self.framing.kind = FRAME_CHUNKED
+        return serialize_response_head(resp, -1, True, self.close_after)
+
+    def respond_stream_data(self, data: list[int]) -> list[int]:
+        if self.phase != PH_STREAMING:
+            return []
+        if self.framing.kind == FRAME_CHUNKED:
+            return encode_chunk(data)
+        out: list[int] = []
+        append_bytes(out, data)
+        return out
+
+    def respond_stream_end(self, trailers: Headers) -> list[int]:
+        if self.phase != PH_STREAMING:
+            return []
+        out: list[int] = []
+        if self.framing.kind == FRAME_CHUNKED:
+            out = encode_last_chunk(trailers)
+        self.phase = PH_RESPOND
+        self._finish_response(200)
+        return out
+
+
+class ClientConn:
+    """Client half of one HTTP/1.x connection (one request in flight at a time)."""
+
+    limits: Limits
+    buf: list[int]
+    pos: int
+    eof: bool
+    phase: int
+    framing: Framing
+    decoder: ChunkDecoder
+    left: int
+    head_request: bool
+    keep_alive: bool
+    sending_chunked: bool
+    reusable_flag: bool
+
+    def __init__(self, limits: Limits) -> None:
+        self.limits = limits
+        self.buf = []
+        self.pos = 0
+        self.eof = False
+        self.phase = PH_RESPOND
+        self.framing = Framing()
+        self.decoder = ChunkDecoder(limits)
+        self.left = 0
+        self.head_request = False
+        self.keep_alive = True
+        self.sending_chunked = False
+        self.reusable_flag = True
+
+    def receive(self, data: list[int]) -> None:
+        if self.pos >= len(self.buf):
+            self.buf = data[0:len(data)]
+            self.pos = 0
+            return
+        if self.pos > 65536 and self.pos * 2 > len(self.buf):
+            rest: list[int] = self.buf[self.pos:]
+            self.buf = rest
+            self.pos = 0
+        append_bytes(self.buf, data)
+
+    def receive_eof(self) -> None:
+        self.eof = True
+
+    def reusable(self) -> bool:
+        """True when the connection can carry another request: the previous
+        exchange finished, both sides agreed to keep it open, and no stray
+        bytes are buffered."""
+        return self.phase == PH_RESPOND and self.reusable_flag and self.keep_alive and not self.eof and self.pos >= len(self.buf)
+
+    def is_closed(self) -> bool:
+        return self.phase == PH_CLOSED
+
+    def send_request(self, req: Request) -> list[int]:
+        """Wire bytes of a request with a known body. Returns an empty list when
+        the request is invalid or the connection is busy; see ``check_request``."""
+        if self.phase != PH_RESPOND or check_request(req) != "":
+            return []
+        out: list[int] = serialize_request_head(req, len(req.body), False)
+        append_bytes(out, req.body)
+        self._begin(req)
+        return out
+
+    def send_request_head(self, req: Request) -> list[int]:
+        """Start a request whose body is sent in chunks (HTTP/1.1 only).
+        Follow with ``send_request_data`` and ``send_request_end``."""
+        if self.phase != PH_RESPOND or check_request(req) != "" or req.version != "HTTP/1.1":
+            return []
+        self._begin(req)
+        self.sending_chunked = True
+        return serialize_request_head(req, -1, True)
+
+    def send_request_data(self, data: list[int]) -> list[int]:
+        if not self.sending_chunked:
+            return []
+        return encode_chunk(data)
+
+    def send_request_end(self, trailers: Headers) -> list[int]:
+        if not self.sending_chunked:
+            return []
+        self.sending_chunked = False
+        return encode_last_chunk(trailers)
+
+    def _begin(self, req: Request) -> None:
+        self.phase = PH_HEAD
+        self.head_request = req.method == "HEAD"
+        self.reusable_flag = not req.headers.has_token("connection", "close")
+        self.framing = Framing()
+
+    def poll(self) -> Event:
+        if self.phase == PH_HEAD:
+            return self._poll_head()
+        if self.phase == PH_BODY:
+            return self._poll_body()
+        if self.phase == PH_CLOSED:
+            return Event(EV_CLOSED)
+        return Event(EV_PAUSED)
+
+    def _poll_head(self) -> Event:
+        if self.pos >= len(self.buf):
+            if self.eof:
+                self.phase = PH_CLOSED
+                return _error_event(502, "connection-closed")
+            return Event(EV_NEED_DATA)
+        head: Head = parse_response_head(self.buf, self.pos, self.limits)
+        if head.state == PARTIAL:
+            if self.eof:
+                self.phase = PH_CLOSED
+                return _error_event(502, "truncated-head")
+            return Event(EV_NEED_DATA)
+        if head.state == ERROR:
+            self.phase = PH_CLOSED
+            return _error_event(502, head.error)
+        fr: Framing = response_framing(head.headers, head.minor, head.code, self.head_request, self.limits)
+        if not fr.ok:
+            self.phase = PH_CLOSED
+            return _error_event(502, fr.error)
+        self.pos = head.consumed
+        resp: Response = Response(head.code, head.reason)
+        resp.headers = head.headers
+        if head.minor == 0:
+            resp.version = "HTTP/1.0"
+        if head.code < 200 and head.code != 101:
+            ev0: Event = Event(EV_INFO)
+            ev0.response = resp
+            return ev0
+        self.framing = fr
+        self.keep_alive = fr.keep_alive
+        self.left = fr.length
+        if fr.kind == FRAME_CHUNKED:
+            self.decoder = ChunkDecoder(self.limits)
+        ev: Event = Event(EV_HEAD)
+        ev.response = resp
+        if head.code == 101:
+            self.phase = PH_UPGRADED
+            self.framing.kind = FRAME_NONE
+        else:
+            self.phase = PH_BODY
+        return ev
+
+    def take_buffered(self) -> list[int]:
+        rest: list[int] = self.buf[self.pos:]
+        self.buf = []
+        self.pos = 0
+        return rest
+
+    def _poll_body(self) -> Event:
+        kind: int = self.framing.kind
+        if kind == FRAME_NONE:
+            return self._finish(Headers())
+        avail: int = len(self.buf) - self.pos
+        if kind == FRAME_LENGTH:
+            if avail == 0:
+                if self.eof:
+                    self.phase = PH_CLOSED
+                    return _error_event(502, "truncated-body")
+                return Event(EV_NEED_DATA)
+            take: int = avail
+            if take > self.left:
+                take = self.left
+            ev: Event = Event(EV_DATA)
+            stop: int = self.pos + take
+            ev.data = self.buf[self.pos:stop]
+            self.pos = stop
+            self.left -= take
+            if self.left == 0:
+                self.framing.kind = FRAME_NONE
+            return ev
+        if kind == FRAME_UNTIL_CLOSE:
+            if avail > 0:
+                ev3: Event = Event(EV_DATA)
+                j: int = self.pos
+                while j < len(self.buf):
+                    ev3.data.append(self.buf[j])
+                    j += 1
+                self.pos = len(self.buf)
+                return ev3
+            if self.eof:
+                self.reusable_flag = False
+                self.phase = PH_CLOSED
+                return Event(EV_END)
+            return Event(EV_NEED_DATA)
+        self.pos = self.decoder.feed(self.buf, self.pos, len(self.buf))
+        out: list[int] = self.decoder.take_out()
+        if self.decoder.failed():
+            self.phase = PH_CLOSED
+            return _error_event(502, self.decoder.error)
+        if len(out) > 0:
+            ev2: Event = Event(EV_DATA)
+            ev2.data = out
+            return ev2
+        if self.decoder.done():
+            return self._finish(self.decoder.trailers)
+        if self.eof:
+            self.phase = PH_CLOSED
+            return _error_event(502, "truncated-body")
+        return Event(EV_NEED_DATA)
+
+    def _finish(self, trailers: Headers) -> Event:
+        self.phase = PH_RESPOND
+        ev: Event = Event(EV_END)
+        ev.trailers = trailers
+        return ev

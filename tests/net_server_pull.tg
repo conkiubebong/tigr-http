@@ -1,0 +1,75 @@
+"""Loopback server for tests/run_tests.ps1 without Handler classes (builds on Linux).
+
+Usage: net_server_pull PORT CONNECTIONS
+"""
+
+import sys
+from tigr_http.message import Limits, Request, Response, text_response
+from tigr_http.pull import PullSession
+from tigr_http.router import RouteMatch, Router
+from tigr_http.stream import socket_accept, socket_read, socket_write
+import net
+
+
+def answer(router: Router, req: Request) -> Response:
+    m: RouteMatch = router.resolve(req.method, req.path())
+    if m.status == 200 and m.handler_id == 0:
+        return text_response(200, "hello " + m.params["name"] + "\n")
+    if m.status == 200:
+        r: Response = Response(200)
+        r.headers.add("Content-Type", "text/plain; charset=utf-8")
+        r.body = req.body
+        return r
+    if m.status == 405:
+        r2: Response = text_response(405, "method not allowed\n")
+        r2.headers.add("Allow", m.allow)
+        return r2
+    return text_response(404, "not found\n")
+
+
+def serve_one(sock: int, router: Router) -> None:
+    session: PullSession = PullSession(Limits())
+    while not session.closed():
+        data: list[int] = socket_read(sock, 16384)
+        out: list[int] = []
+        if len(data) == 0:
+            out = session.feed_eof()
+        else:
+            out = session.feed(data)
+        req: Request = session.next_request()
+        while req.method != "":
+            more: list[int] = session.respond(answer(router, req))
+            for b in more:
+                out.append(b)
+            req = session.next_request()
+        if len(out) > 0:
+            socket_write(sock, out)
+        if len(data) == 0:
+            return
+
+
+def main() -> int:
+    # argv holds the program path first on Windows and not on Linux: use the last two
+    n: int = len(sys.argv)
+    port: int = int(sys.argv[n - 2])
+    count: int = int(sys.argv[n - 1])
+    router: Router = Router()
+    router.add("GET", "/hello/{name}", 0)
+    router.add("POST", "/echo", 1)
+    listener: int = net.tcp_listen("127.0.0.1", port)
+    if listener < 0:
+        return 2
+    served: int = 0
+    while served < count:
+        client: int = socket_accept(listener)
+        if client < 0:
+            return 3
+        serve_one(client, router)
+        net.close(client)
+        served += 1
+    net.close(listener)
+    print("served " + str(served))
+    return 0
+
+
+sys.exit(main())

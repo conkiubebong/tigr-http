@@ -1,0 +1,224 @@
+"""Split independence and mutation robustness.
+
+For every golden case, and for byte-level mutations of it, the connection must
+reach the same result whether the bytes arrive at once or in small pieces, and
+must never trap (index out of range, endless loop).
+
+Run from the repository root:  daomai run --path . tests/fuzz_test.tg
+"""
+
+import fs
+import sys
+from tigr_http.conn import ServerConn, ClientConn, Event, EV_HEAD, EV_DATA, EV_END, EV_ERROR, EV_NEED_DATA, EV_CLOSED, EV_PAUSED, EV_INFO
+from tigr_http.message import Limits, Response
+from tigr_http._bytes import hex_lower
+
+class Rng:
+    """A small linear congruential generator, so runs repeat exactly."""
+
+    state: int
+
+    def __init__(self, seed: int) -> None:
+        self.state = seed
+
+    def next(self, n: int) -> int:
+        self.state = (self.state * 1103515245 + 12345) & 2147483647
+        return (self.state >> 8) % n
+
+
+def unhex(s: str) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    digits: str = "0123456789abcdef"
+    while i + 1 < len(s):
+        out.append(digits.find(s[i]) * 16 + digits.find(s[i + 1]))
+        i += 2
+    return out
+
+
+def small_limits() -> Limits:
+    l: Limits = Limits()
+    l.max_head_bytes = 4096
+    l.max_body_bytes = 4096
+    return l
+
+
+def server_signature(data: list[int], piece: int) -> str:
+    """Run the bytes through a server connection in pieces of ``piece`` bytes
+    (0 means all at once), answering every request with 204, and summarize."""
+    c: ServerConn = ServerConn(small_limits())
+    sig: list[str] = []
+    pos: int = 0
+    n: int = len(data)
+    fed_eof: bool = False
+    guard: int = 0
+    body_len: int = 0
+    while guard < 200000:
+        guard += 1
+        e: Event = c.poll()
+        k: int = e.kind
+        if k == EV_HEAD:
+            sig.append("H:" + e.request.method + " " + e.request.target)
+            body_len = 0
+        elif k == EV_DATA:
+            body_len += len(e.data)
+        elif k == EV_END:
+            sig.append("E:" + str(body_len))
+            c.respond(Response(204))
+        elif k == EV_ERROR:
+            sig.append("X")
+            return ",".join(sig)
+        elif k == EV_CLOSED:
+            sig.append("C")
+            return ",".join(sig)
+        elif k == EV_NEED_DATA:
+            if pos < n:
+                step: int = piece
+                if step == 0 or step > n - pos:
+                    step = n - pos
+                c.receive(data[pos:pos + step])
+                pos += step
+            elif not fed_eof:
+                c.receive_eof()
+                fed_eof = True
+            else:
+                return ",".join(sig) + ",?"
+        else:
+            if c.is_closed():
+                sig.append("C")
+                return ",".join(sig)
+            # paused without a response cannot happen: every END is answered
+            return ",".join(sig) + ",!"
+    return ",".join(sig) + ",LOOP"
+
+
+def client_signature(data: list[int], piece: int) -> str:
+    c: ClientConn = ClientConn(small_limits())
+    from tigr_http.message import Request
+    req: Request = Request("GET", "/", "HTTP/1.1")
+    req.headers.add("Host", "h")
+    c.send_request(req)
+    sig: list[str] = []
+    pos: int = 0
+    n: int = len(data)
+    fed_eof: bool = False
+    guard: int = 0
+    body_len: int = 0
+    while guard < 200000:
+        guard += 1
+        e: Event = c.poll()
+        k: int = e.kind
+        if k == EV_HEAD:
+            sig.append("H:" + str(e.response.status))
+            body_len = 0
+        elif k == EV_INFO:
+            sig.append("I")
+        elif k == EV_DATA:
+            body_len += len(e.data)
+        elif k == EV_END:
+            sig.append("E:" + str(body_len))
+            return ",".join(sig)
+        elif k == EV_ERROR:
+            sig.append("X")
+            return ",".join(sig)
+        elif k == EV_NEED_DATA:
+            if pos < n:
+                step: int = piece
+                if step == 0 or step > n - pos:
+                    step = n - pos
+                c.receive(data[pos:pos + step])
+                pos += step
+            elif not fed_eof:
+                c.receive_eof()
+                fed_eof = True
+            else:
+                return ",".join(sig) + ",?"
+        else:
+            return ",".join(sig) + ",!"
+    return ",".join(sig) + ",LOOP"
+
+
+def mutate(r: Rng, data: list[int]) -> list[int]:
+    out: list[int] = data[0:len(data)]
+    if len(out) == 0:
+        return out
+    kind: int = r.next(4)
+    i: int = r.next(len(out))
+    if kind == 0:
+        out[i] = r.next(256)
+    elif kind == 1:
+        out[i] = [13, 10, 32, 58, 9, 0, 59, 48][r.next(8)]
+    elif kind == 2:
+        return out[0:i]
+    else:
+        j: int = r.next(len(out))
+        t: int = out[i]
+        out[i] = out[j]
+        out[j] = t
+    return out
+
+
+def main() -> int:
+    r: Rng = Rng(12345)
+    failures: int = 0
+    runs: int = 0
+    names: list[str] = []
+    datas: list[list[int]] = []
+    kinds: list[str] = []
+    for line0 in fs.read_text("tests/golden/cases.tsv").split("\n"):
+        line: str = line0
+        if line.endswith("\r"):
+            line = line[0:len(line) - 1]
+        if len(line) == 0:
+            continue
+        p: list[str] = line.split("\t")
+        names.append(p[0])
+        kinds.append(p[1])
+        if len(p) > 2:
+            datas.append(unhex(p[2]))
+        else:
+            datas.append([])
+    i: int = 0
+    while i < len(names):
+        for piece in [1, 2, 3, 7, 64]:
+            sig_all: str = ""
+            sig_part: str = ""
+            if kinds[i] == "resp":
+                sig_all = client_signature(datas[i], 0)
+                sig_part = client_signature(datas[i], piece)
+            else:
+                sig_all = server_signature(datas[i], 0)
+                sig_part = server_signature(datas[i], piece)
+            runs += 1
+            if sig_all != sig_part:
+                failures += 1
+                print("SPLIT DIFFERENCE " + names[i] + " piece " + str(piece))
+                print("  whole: " + sig_all)
+                print("  split: " + sig_part)
+        # mutations
+        m: int = 0
+        while m < 40:
+            mutated: list[int] = mutate(r, datas[i])
+            if r.next(3) == 0:
+                mutated = mutate(r, mutated)
+            a: str = ""
+            b: str = ""
+            if kinds[i] == "resp":
+                a = client_signature(mutated, 0)
+                b = client_signature(mutated, 1 + r.next(9))
+            else:
+                a = server_signature(mutated, 0)
+                b = server_signature(mutated, 1 + r.next(9))
+            runs += 1
+            if a != b or a.endswith("LOOP") or a.endswith("!"):
+                failures += 1
+                print("MUTATION DIFFERENCE " + names[i] + ": " + a + " | " + b)
+            m += 1
+        i += 1
+    print("fuzz: " + str(runs) + " runs, " + str(failures) + " failures")
+    if failures > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())
