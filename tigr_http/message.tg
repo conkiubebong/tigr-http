@@ -35,6 +35,12 @@ class Limits:
         self.max_trailer_bytes = max_trailer_bytes
         self.max_chunk_ext_bytes = max_chunk_ext_bytes
 
+    def copy(self) -> Limits:
+        """An independent copy (a constructor that stores limits copies them, so
+        one ``Limits`` can configure any number of connections)."""
+        c: Limits = Limits(self.max_head_bytes, self.max_headers, self.max_body_bytes, self.max_line_bytes, self.max_trailer_bytes, self.max_chunk_ext_bytes)
+        return c
+
 
 class Request:
     """An HTTP request. ``body`` holds bytes (0..255 per element)."""
@@ -108,6 +114,16 @@ class Request:
             return 0
         return 1
 
+    def copy(self) -> Request:
+        """An independent copy of the whole request, body included."""
+        r: Request = Request(self.method, self.target, self.version)
+        r.headers = self.headers.copy()
+        r.body = self.body[0:len(self.body)]
+        r.trailers = self.trailers.copy()
+        for k in self.params.keys():
+            r.params[k] = self.params[k]
+        return r
+
 
 class Response:
     """An HTTP response. ``reason`` empty means the standard text of ``status``."""
@@ -132,6 +148,15 @@ class Response:
 
     def set_body_text(self, text: str) -> None:
         self.body = utf8(text)
+
+    def copy(self) -> Response:
+        """An independent copy of the whole response, body included."""
+        r: Response = Response(self.status, self.reason)
+        r.version = self.version
+        r.headers = self.headers.copy()
+        r.body = self.body[0:len(self.body)]
+        r.trailers = self.trailers.copy()
+        return r
 
 
 def text_response(status: int, text: str, content_type: str = "text/plain; charset=utf-8") -> Response:

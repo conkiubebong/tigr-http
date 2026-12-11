@@ -51,7 +51,8 @@ def socket_write(sock: int, data: list[int]) -> int:
         else:
             while end > pos + 1 and (data[end] & 192) == 128:
                 end -= 1
-        sent: int = net.send(sock, decode_all(data[pos:end]))
+        piece: list[int] = data[pos:end]
+        sent: int = net.send(sock, decode_all(piece))
         if sent <= 0:
             return -1
         pos += sent
@@ -60,7 +61,7 @@ def socket_write(sock: int, data: list[int]) -> int:
 def exchange_socket(sock: int, req: Request, limits: Limits, read_size: int = 16384) -> ClientSession:
     """Send ``req`` on a ``net`` socket and read one response. Check ``done()``
     on the result; the caller closes the socket."""
-    session: ClientSession = ClientSession(limits)
+    session: ClientSession = ClientSession(limits.copy())
     wire: list[int] = session.start(req)
     if len(wire) == 0:
         return session
@@ -129,7 +130,7 @@ def do_request(url: str, req: Request, limits: Limits) -> FetchResult:
     net.close(sock)
     if s.done():
         r.ok = True
-        r.response = s.response
+        r.response = s.response.copy()
     else:
         r.error = s.error
     return r
@@ -156,5 +157,5 @@ def post(url: str, content_type: str, body: list[int], limits: Limits) -> FetchR
     req.headers.add("Host", t.authority())
     req.headers.add("User-Agent", "tigr-http")
     req.headers.add("Content-Type", content_type)
-    req.body = body
+    req.body = body[0:len(body)]
     return do_request(url, req, limits)

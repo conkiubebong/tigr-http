@@ -18,7 +18,7 @@ def answer(router: Router, req: Request) -> Response:
     if m.status == 200:
         r: Response = Response(200)
         r.headers.add("Content-Type", "text/plain; charset=utf-8")
-        r.body = req.body
+        r.body = req.body[0:len(req.body)]
         return r
     if m.status == 405:
         r2: Response = text_response(405, "method not allowed\n")
@@ -51,8 +51,9 @@ def serve_one(sock: int, router: Router) -> None:
 def main() -> int:
     # argv holds the program path first on Windows and not on Linux: use the last two
     n: int = len(sys.argv)
-    port: int = int(sys.argv[n - 2])
-    count: int = int(sys.argv[n - 1])
+    args: list[str] = sys.argv
+    port: int = int(args[n - 2])
+    count: int = int(args[n - 1])
     router: Router = Router()
     router.add("GET", "/hello/{name}", 0)
     router.add("POST", "/echo", 1)

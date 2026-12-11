@@ -74,7 +74,8 @@ def test_oneshot_requests() -> None:
     p: Parsed = parse_request_bytes(bytes_of("POST /a?b=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\na\r\n\r\n"), lim())
     check(p.state == P_OK and decode_all(p.request.body) == "a\r\n\r\n", "body may contain a blank line")
     p = parse_request_bytes(bytes_of("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\ncafé"), lim())
-    check(p.state == P_OK and p.consumed == len(bytes_of("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\ncaf")) + 1, "length counts bytes, not characters (cut inside a character)")
+    cut: list[int] = bytes_of("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\ncaf")
+    check(p.state == P_OK and p.consumed == len(cut) + 1, "length counts bytes, not characters (cut inside a character)")
     p = parse_request_bytes(bytes_of("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\ncafé"), lim())
     check(p.state == P_OK and len(p.request.body) == 5, "length counts bytes, not characters (ok)")
     p = parse_request_bytes(bytes_of("GET / HTTP/1.1\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"), lim())
@@ -339,7 +340,8 @@ def test_client() -> None:
     req.body = [0, 255, 10]
     s: ClientSession = ClientSession(lim())
     out: list[int] = s.start(req)
-    check(len(out) > 0 and "Content-Length: 3\r\n" in decode_all(out[0:len(out) - 3]), "client request has the byte length")
+    head_part: list[int] = out[0:len(out) - 3]
+    check(len(out) > 0 and "Content-Length: 3\r\n" in decode_all(head_part), "client request has the byte length")
     check(out[len(out) - 2] == 255, "client request body bytes")
     s.feed(bytes_of("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"))
     check(not s.done(), "response incomplete")
@@ -365,7 +367,10 @@ def test_client() -> None:
     check(t.ok and t.host == "::1" and t.authority() == "[::1]", "split_url ipv6")
     t = split_url("http://h?q=1")
     check(t.ok and t.path == "/?q=1", "split_url empty path with query")
-    check(not split_url("ftp://h/").ok and not split_url("http:///x").ok and not split_url("http://h:99999/").ok, "split_url rejects")
+    u1: Target = split_url("ftp://h/")
+    u2: Target = split_url("http:///x")
+    u3: Target = split_url("http://h:99999/")
+    check(not u1.ok and not u2.ok and not u3.ok, "split_url rejects")
 
 
 # --------------------------------------------------------------- legacy ---

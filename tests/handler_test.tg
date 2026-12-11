@@ -35,7 +35,7 @@ class Echo(Handler):
         r: Response = Response(200)
         r.headers.add("Content-Type", "application/octet-stream")
         r.headers.add("X-Id", req.param("id"))
-        r.body = req.body
+        r.body = req.body[0:len(req.body)]
         return r
 
 
@@ -62,7 +62,8 @@ def test_mux_and_middleware() -> None:
     app: SetHeader = SetHeader(mux, "X-Frame-Options", "DENY")
     s: Session = Session(app, lim())
     inb: list[int] = bytes_of("GET /who/ann?x=1 HTTP/1.1\r\nHost: h\r\n\r\nPOST /echo/7 HTTP/1.1\r\nContent-Length: 4\r\n\r\n")
-    for bb in [0, 255, 13, 10]:
+    tail_bytes: list[int] = [0, 255, 13, 10]
+    for bb in tail_bytes:
         inb.append(bb)
     out: list[int] = s.feed(inb)
     txt: str = decode_all(out)

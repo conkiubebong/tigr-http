@@ -143,6 +143,7 @@ class ClientSession:
     max_body: int
 
     def __init__(self, limits: Limits) -> None:
+        self.max_body = limits.max_body_bytes
         self.conn = ClientConn(limits)
         self.response = Response(0)
         self.error = ""
@@ -150,7 +151,6 @@ class ClientSession:
         self.broken = False
         self.got_head = False
         self.body_total = 0
-        self.max_body = limits.max_body_bytes
 
     def start(self, req: Request) -> list[int]:
         """Bytes to send. Empty when the request is invalid (``error`` says so)."""
@@ -188,7 +188,7 @@ class ClientSession:
             e: Event = self.conn.poll()
             k: int = e.kind
             if k == EV_HEAD:
-                self.response = e.response
+                self.response = e.response.copy()
                 self.got_head = True
             elif k == EV_DATA:
                 self.body_total += len(e.data)

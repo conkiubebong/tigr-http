@@ -33,7 +33,9 @@ def routes_and_methods(router: Router) -> int:
     result = router.resolve("GET", "/users/team/frontend")
     if result.handler_id != 4 or result.params["rest"] != "team/frontend":
         return 11
-    if router.resolve("GET", "/users/").status != 404 or router.resolve("GET", "/users/42?q=1").status != 400:
+    r_a: RouteMatch = router.resolve("GET", "/users/")
+    r_b: RouteMatch = router.resolve("GET", "/users/42?q=1")
+    if r_a.status != 404 or r_b.status != 400:
         return 12
     return 0
 
@@ -45,13 +47,17 @@ def mount_groups(router: Router) -> int:
         return 13
     if not router.mount("/v1", group):
         return 14
-    if router.resolve("GET", "/v1/").handler_id != 10 or router.resolve("POST", "/v1/job/current").handler_id != 11:
+    m_a: RouteMatch = router.resolve("GET", "/v1/")
+    m_b: RouteMatch = router.resolve("POST", "/v1/job/current")
+    if m_a.handler_id != 10 or m_b.handler_id != 11:
         return 15
-    if router.resolve("GET", "/v1").status != 404 or router.mount("/bad/{name}", group):
+    m_c: RouteMatch = router.resolve("GET", "/v1")
+    if m_c.status != 404 or router.mount("/bad/{name}", group):
         return 16
     if not router.add("POST", "/v2/job/{id}", 20):
         return 17
-    if router.mount("/v2", group) or router.resolve("GET", "/v2/").status != 404:
+    m_d: RouteMatch = router.resolve("GET", "/v2/")
+    if router.mount("/v2", group) or m_d.status != 404:
         return 18
     return 0
 

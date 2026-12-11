@@ -27,7 +27,8 @@ def hex2(b: int) -> str:
 
 def hex_of(text: str) -> str:
     out: list[str] = []
-    for b in utf8(text):
+    raw: list[int] = utf8(text)
+    for b in raw:
         out.append(hex2(b))
     return "".join(out)
 
@@ -80,7 +81,8 @@ def sorted_headers(h: Headers) -> str:
         if key == "host" or key == "transfer-encoding":
             continue
         vals: list[str] = []
-        for v in h.get_all(key):
+        got: list[str] = h.get_all(key)
+        for v in got:
             vals.append(hex_of(v))
         parts.append(key + "=" + "+".join(vals))
     return ",".join(parts)
@@ -149,7 +151,8 @@ def ours_conn(kind: str, data: list[int]) -> str:
 def read_table(path: str) -> dict[str, str]:
     out: dict[str, str] = {}
     text: str = fs.read_text(path)
-    for line0 in text.split("\n"):
+    text_lines: list[str] = text.split("\n")
+    for line0 in text_lines:
         line: str = line0
         if line.endswith("\r"):
             line = line[0:len(line) - 1]
@@ -174,7 +177,9 @@ def main() -> int:
     cases: dict[str, str] = {}
     kinds: dict[str, str] = {}
     order: list[str] = []
-    for line in fs.read_text(base + "cases.tsv").split("\n"):
+    case_text: str = fs.read_text(base + "cases.tsv")
+    case_lines: list[str] = case_text.split("\n")
+    for line in case_lines:
         if len(line) == 0:
             continue
         p: list[str] = line.split("\t")
@@ -188,7 +193,9 @@ def main() -> int:
     go: dict[str, str] = read_table(base + "go.tsv")
     div_http: dict[str, str] = {}
     div_go: dict[str, str] = {}
-    for line2 in fs.read_text(base + "divergence.tsv").split("\n"):
+    div_text: str = fs.read_text(base + "divergence.tsv")
+    div_lines: list[str] = div_text.split("\n")
+    for line2 in div_lines:
         if len(line2) < 3 or line2.startswith("#"):
             continue
         q: list[str] = line2.split("\t")

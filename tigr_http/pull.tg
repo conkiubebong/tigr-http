@@ -35,13 +35,15 @@ class PullSession:
     """One server connection, driven by the caller."""
 
     conn: ServerConn
-    req: Request
+    cur: list[Request]
+    done_reqs: list[Request]
     ready: bool
     answered: int
 
     def __init__(self, limits: Limits) -> None:
         self.conn = ServerConn(limits)
-        self.req = Request()
+        self.cur = []
+        self.done_reqs = []
         self.ready = False
         self.answered = 0
 
@@ -60,7 +62,7 @@ class PullSession:
         method when none is ready. Answer it with ``respond`` before asking again."""
         if self.ready:
             self.ready = False
-            return self.req
+            return self.done_reqs.pop()
         return Request("", "", "HTTP/1.1")
 
     def respond(self, resp: Response) -> list[int]:
@@ -90,19 +92,25 @@ class PullSession:
             if k == EV_NEED_DATA or k == EV_PAUSED or k == EV_CLOSED:
                 return out
             if k == EV_HEAD:
-                self.req = e.request
+                head_copy: Request = e.request.copy()
+                self.cur.append(head_copy)
                 if e.expect_continue:
                     append_bytes(out, self.conn.interim_continue())
             elif k == EV_DATA:
-                if len(self.req.body) == 0:
-                    self.req.body = e.data[0:len(e.data)]
-                else:
-                    append_bytes(self.req.body, e.data)
+                if len(self.cur) > 0:
+                    if len(self.cur[0].body) == 0:
+                        self.cur[0].body = e.data[0:len(e.data)]
+                    else:
+                        append_bytes(self.cur[0].body, e.data)
             elif k == EV_END:
                 i: int = 0
                 while i < len(e.trailers.names):
-                    self.req.trailers.add(e.trailers.names[i], e.trailers.values[i])
+                    tn: str = e.trailers.names[i]
+                    tv: str = e.trailers.values[i]
+                    self.cur[0].trailers.add(tn, tv)
                     i += 1
+                finished: Request = self.cur.pop()
+                self.done_reqs.append(finished)
                 self.ready = True
                 return out
             elif k == EV_ERROR:

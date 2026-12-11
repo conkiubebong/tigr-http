@@ -16,15 +16,16 @@ class Echo(Handler):
     def serve(self, req: Request) -> Response:
         r: Response = Response(200)
         r.headers.add("Content-Type", "text/plain; charset=utf-8")
-        r.body = req.body
+        r.body = req.body[0:len(req.body)]
         return r
 
 
 def main() -> int:
     # argv holds the program path first on Windows and not on Linux: use the last two
     n: int = len(sys.argv)
-    port: int = int(sys.argv[n - 2])
-    count: int = int(sys.argv[n - 1])
+    args: list[str] = sys.argv
+    port: int = int(args[n - 2])
+    count: int = int(args[n - 1])
     mux: Mux = Mux()
     mux.get("/hello/{name}", Hello())
     mux.post("/echo", Echo())

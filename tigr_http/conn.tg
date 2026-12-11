@@ -114,13 +114,13 @@ class ServerConn:
     saw_bytes: bool
 
     def __init__(self, limits: Limits) -> None:
+        self.decoder = ChunkDecoder(limits)
         self.limits = limits
         self.buf = []
         self.pos = 0
         self.eof = False
         self.phase = PH_HEAD
         self.framing = Framing()
-        self.decoder = ChunkDecoder(limits)
         self.left = 0
         self.keep_alive = True
         self.head_request = False
@@ -196,7 +196,7 @@ class ServerConn:
         if not fr.ok:
             return self._close_with_error(fr.http_status, fr.error)
         self.pos = head.consumed
-        self.framing = fr
+        self.framing.assign(fr)
         self.minor = head.minor
         self.keep_alive = fr.keep_alive
         self.head_request = head.method == "HEAD"
@@ -205,7 +205,7 @@ class ServerConn:
         ev.request = Request(head.method, head.target, "HTTP/1.1")
         if head.minor == 0:
             ev.request.version = "HTTP/1.0"
-        ev.request.headers = head.headers
+        ev.request.headers = head.headers.copy()
         ev.expect_continue = fr.expect_continue
         self.phase = PH_BODY
         self.body_complete = False
@@ -256,7 +256,7 @@ class ServerConn:
         self.phase = PH_RESPOND
         self.body_complete = True
         ev: Event = Event(EV_END)
-        ev.trailers = trailers
+        ev.trailers = trailers.copy()
         return ev
 
     def interim_continue(self) -> list[int]:
@@ -398,13 +398,13 @@ class ClientConn:
     reusable_flag: bool
 
     def __init__(self, limits: Limits) -> None:
+        self.decoder = ChunkDecoder(limits)
         self.limits = limits
         self.buf = []
         self.pos = 0
         self.eof = False
         self.phase = PH_RESPOND
         self.framing = Framing()
-        self.decoder = ChunkDecoder(limits)
         self.left = 0
         self.head_request = False
         self.keep_alive = True
@@ -500,14 +500,14 @@ class ClientConn:
             return _error_event(502, fr.error)
         self.pos = head.consumed
         resp: Response = Response(head.code, head.reason)
-        resp.headers = head.headers
+        resp.headers = head.headers.copy()
         if head.minor == 0:
             resp.version = "HTTP/1.0"
         if head.code < 200 and head.code != 101:
             ev0: Event = Event(EV_INFO)
             ev0.response = resp
             return ev0
-        self.framing = fr
+        self.framing.assign(fr)
         self.keep_alive = fr.keep_alive
         self.left = fr.length
         if fr.kind == FRAME_CHUNKED:
@@ -582,5 +582,5 @@ class ClientConn:
     def _finish(self, trailers: Headers) -> Event:
         self.phase = PH_RESPOND
         ev: Event = Event(EV_END)
-        ev.trailers = trailers
+        ev.trailers = trailers.copy()
         return ev

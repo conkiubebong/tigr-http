@@ -81,7 +81,8 @@ class _Route:
             if kind == "1":
                 params[self.parts[i]] = parts[i]
             elif kind == "0":
-                params[self.parts[i]] = "/".join(parts[i:])
+                tail: list[str] = parts[i:]
+                params[self.parts[i]] = "/".join(tail)
         return params
 
 
@@ -129,7 +130,8 @@ class Router:
         self.fixed_handlers = {}
         self.fixed_methods = {}
 
-    def _insert(self, route: _Route) -> None:
+    def _index(self, route: _Route) -> None:
+        """Record a route without a parameter in the lookup tables."""
         if "0" not in route.rank and "1" not in route.rank:
             key: str = route.method + " " + route.pattern
             self.fixed_handlers[key] = route.handler_id
@@ -137,7 +139,6 @@ class Router:
                 self.fixed_methods[route.pattern] += ", " + route.method
             else:
                 self.fixed_methods[route.pattern] = route.method
-        self.routes.append(route)
 
     def _resolve_fixed(self, method: str, path: str) -> RouteMatch:
         params: dict[str, str] = {}
@@ -157,7 +158,8 @@ class Router:
         route: _Route = _Route(method, pattern, handler_id)
         if route.rank == "" or _conflicts(self.routes, route):
             return False
-        self._insert(route)
+        self._index(route)
+        self.routes.append(route)
         return True
 
     def mount(self, prefix: str, child: Router) -> bool:
@@ -170,8 +172,13 @@ class Router:
             if mounted.rank == "" or _conflicts(self.routes, mounted):
                 return False
             staged.append(mounted)
-        for mounted in staged:
-            self._insert(mounted)
+        reversed_routes: list[_Route] = []
+        while len(staged) > 0:
+            reversed_routes.append(staged.pop())
+        while len(reversed_routes) > 0:
+            moved: _Route = reversed_routes.pop()
+            self._index(moved)
+            self.routes.append(moved)
         return True
 
     def resolve(self, method: str, path: str) -> RouteMatch:

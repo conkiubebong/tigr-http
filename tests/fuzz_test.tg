@@ -76,7 +76,8 @@ def server_signature(data: list[int], piece: int) -> str:
                 step: int = piece
                 if step == 0 or step > n - pos:
                     step = n - pos
-                c.receive(data[pos:pos + step])
+                piece_bytes: list[int] = data[pos:pos + step]
+                c.receive(piece_bytes)
                 pos += step
             elif not fed_eof:
                 c.receive_eof()
@@ -126,7 +127,8 @@ def client_signature(data: list[int], piece: int) -> str:
                 step: int = piece
                 if step == 0 or step > n - pos:
                     step = n - pos
-                c.receive(data[pos:pos + step])
+                piece_bytes: list[int] = data[pos:pos + step]
+                c.receive(piece_bytes)
                 pos += step
             elif not fed_eof:
                 c.receive_eof()
@@ -147,7 +149,8 @@ def mutate(r: Rng, data: list[int]) -> list[int]:
     if kind == 0:
         out[i] = r.next(256)
     elif kind == 1:
-        out[i] = [13, 10, 32, 58, 9, 0, 59, 48][r.next(8)]
+        specials: list[int] = [13, 10, 32, 58, 9, 0, 59, 48]
+        out[i] = specials[r.next(8)]
     elif kind == 2:
         return out[0:i]
     else:
@@ -165,7 +168,9 @@ def main() -> int:
     names: list[str] = []
     datas: list[list[int]] = []
     kinds: list[str] = []
-    for line0 in fs.read_text("tests/golden/cases.tsv").split("\n"):
+    case_text: str = fs.read_text("tests/golden/cases.tsv")
+    case_lines: list[str] = case_text.split("\n")
+    for line0 in case_lines:
         line: str = line0
         if line.endswith("\r"):
             line = line[0:len(line) - 1]
@@ -180,7 +185,8 @@ def main() -> int:
             datas.append([])
     i: int = 0
     while i < len(names):
-        for piece in [1, 2, 3, 7, 64]:
+        piece_sizes: list[int] = [1, 2, 3, 7, 64]
+        for piece in piece_sizes:
             sig_all: str = ""
             sig_part: str = ""
             if kinds[i] == "resp":

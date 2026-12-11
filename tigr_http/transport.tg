@@ -112,6 +112,12 @@ def serve_once(listener: int, response: HttpResponse, max_bytes: int = 1048576) 
     return sent
 
 
+def _table_response(responses: dict[int, HttpResponse], key: int) -> HttpResponse:
+    """A copy of one entry of a response table (a dict value cannot be passed on)."""
+    hdrs: dict[str, str] = responses[key].headers
+    return HttpResponse(responses[key].status, responses[key].reason, hdrs, responses[key].body)
+
+
 def serve_routed_once(listener: int, router: Router, responses: dict[int, HttpResponse], max_bytes: int = 1048576) -> int:
     """Route one request to a pre-built response table, then close the client."""
     client: int = socket_accept(listener)
@@ -122,14 +128,15 @@ def serve_routed_once(listener: int, router: Router, responses: dict[int, HttpRe
         net.close(client)
         return -1
     match = router.resolve(inbound.method, _path_only(inbound.target))
-    response: HttpResponse
+    sent: int = -1
     if match.status == 200 and match.handler_id in responses:
-        response = responses[match.handler_id]
+        sent = send_response(client, _table_response(responses, match.handler_id), max_bytes)
     elif match.status == 405:
-        response = HttpResponse(405, "MethodNotAllowed", {"allow": match.allow}, "")
+        r405: HttpResponse = HttpResponse(405, "MethodNotAllowed", {"allow": match.allow}, "")
+        sent = send_response(client, r405, max_bytes)
     else:
-        response = HttpResponse(404, "NotFound", {}, "")
-    sent: int = send_response(client, response, max_bytes)
+        r404: HttpResponse = HttpResponse(404, "NotFound", {}, "")
+        sent = send_response(client, r404, max_bytes)
     net.close(client)
     return sent
 
@@ -153,14 +160,15 @@ def serve_routed_n(listener: int, router: Router, responses: dict[int, HttpRespo
             net.close(client)
             return -1
         match = router.resolve(inbound.method, _path_only(inbound.target))
-        response: HttpResponse
+        sent: int = -1
         if match.status == 200 and match.handler_id in responses:
-            response = responses[match.handler_id]
+            sent = send_response(client, _table_response(responses, match.handler_id), max_bytes)
         elif match.status == 405:
-            response = HttpResponse(405, "MethodNotAllowed", {"allow": match.allow}, "")
+            r405: HttpResponse = HttpResponse(405, "MethodNotAllowed", {"allow": match.allow}, "")
+            sent = send_response(client, r405, max_bytes)
         else:
-            response = HttpResponse(404, "NotFound", {}, "")
-        sent: int = send_response(client, response, max_bytes)
+            r404: HttpResponse = HttpResponse(404, "NotFound", {}, "")
+            sent = send_response(client, r404, max_bytes)
         net.close(client)
         if sent < 0:
             return -1

@@ -159,7 +159,8 @@ class Headers:
         i: int = 0
         while i < len(self.keys):
             if self.keys[i] == key:
-                for part in self.values[i].split(","):
+                parts: list[str] = self.values[i].split(",")
+                for part in parts:
                     if ascii_lower(trim_ows(part)) == want:
                         return True
             i += 1
@@ -181,11 +182,17 @@ class Headers:
                 out[k] = self.values[i]
             i += 1
         return out
+
     def copy(self) -> Headers:
+        """A new ``Headers`` with the same lines (strings are plain values, so the
+        key table is copied without being recomputed)."""
         h: Headers = Headers()
         i: int = 0
-        while i < len(self.names):
-            h.add(self.names[i], self.values[i])
+        n: int = len(self.names)
+        while i < n:
+            h.names.append(self.names[i])
+            h.keys.append(self.keys[i])
+            h.values.append(self.values[i])
             i += 1
         return h
 

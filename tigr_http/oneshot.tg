@@ -127,7 +127,7 @@ def parse_request_bytes(data: list[int], limits: Limits) -> Parsed:
     req: Request = Request(head.method, head.target, "HTTP/1.1")
     if head.minor == 0:
         req.version = "HTTP/1.0"
-    req.headers = head.headers
+    req.headers = head.headers.copy()
     end: int = _body(data, head.consumed, fr, limits, req.body, req.trailers, p, False)
     if end < 0:
         return p
@@ -158,7 +158,7 @@ def parse_response_bytes(data: list[int], limits: Limits, head_request: bool = F
         p.status = fr.http_status
         return p
     resp: Response = Response(head.code, head.reason)
-    resp.headers = head.headers
+    resp.headers = head.headers.copy()
     if head.minor == 0:
         resp.version = "HTTP/1.0"
     end: int = _body(data, head.consumed, fr, limits, resp.body, resp.trailers, p, eof)

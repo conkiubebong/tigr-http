@@ -77,35 +77,45 @@ class Framing:
         self.expect_continue = False
         self.upgrade = False
 
+    def assign(self, o: Framing) -> None:
+        """Copy every field of ``o`` into this object."""
+        self.kind = o.kind
+        self.length = o.length
+        self.ok = o.ok
+        self.error = o.error
+        self.http_status = o.http_status
+        self.keep_alive = o.keep_alive
+        self.expect_continue = o.expect_continue
+        self.upgrade = o.upgrade
+
 
 class _Src:
-    """The head bytes plus, when they are all ASCII, the head decoded once so
-    that fields are cut out as zero-copy slices instead of decoded one by one."""
+    """When the head bytes are all ASCII, the head decoded once so that fields
+    are cut out as zero-copy slices instead of decoded one by one. The byte
+    buffer itself is not stored (a stored list would be moved into the object);
+    ``piece`` takes it as an argument."""
 
-    buf: list[int]
     text: str
     base: int
     ascii: bool
 
     def __init__(self, buf: list[int], start: int, end: int) -> None:
-        self.buf = buf
         self.base = start
         self.ascii = is_ascii(buf, start, end)
         self.text = ""
         if self.ascii:
             self.text = decode(buf, start, end)
 
-    def piece(self, a: int, b: int) -> str:
+    def piece(self, buf: list[int], a: int, b: int) -> str:
         if self.ascii:
             return self.text[a - self.base:b - self.base]
-        return decode(self.buf, a, b)
+        return decode(buf, a, b)
 
 
-def _fail(h: Head, error: str, status: int) -> Head:
+def _fail(h: Head, error: str, status: int) -> None:
     h.state = ERROR
     h.error = error
     h.http_status = status
-    return h
 
 
 def skip_empty_lines(buf: list[int], pos: int) -> int:
@@ -185,8 +195,9 @@ def _parse_version(buf: list[int], a: int, b: int) -> int:
     return -2
 
 
-def _parse_headers(buf: list[int], pos: int, end: int, limits: Limits, h: Head, src: _Src) -> Head:
-    """Parse header lines from ``pos`` until the blank line before ``end``."""
+def _parse_headers(buf: list[int], pos: int, end: int, limits: Limits, h: Head, src: _Src) -> None:
+    """Parse header lines from ``pos`` until the blank line before ``end``; the
+    outcome is left in ``h``."""
     count: int = 0
     p: int = pos
     while p < end:
@@ -195,19 +206,23 @@ def _parse_headers(buf: list[int], pos: int, end: int, limits: Limits, h: Head, 
         if ce == p:
             h.consumed = lf + 1
             h.state = COMPLETE
-            return h
+            return
         first: int = buf[p]
         if first == 32 or first == 9:
-            return _fail(h, "obs-fold", 400)
+            _fail(h, "obs-fold", 400)
+            return
         if ce - p > limits.max_line_bytes:
-            return _fail(h, "header-line-too-long", 431)
+            _fail(h, "header-line-too-long", 431)
+            return
         i: int = p
         while i < ce and buf[i] != 58:
             if not is_token_byte(buf[i]):
-                return _fail(h, "header-name", 400)
+                _fail(h, "header-name", 400)
+                return
             i += 1
         if i == p or i >= ce:
-            return _fail(h, "header-name", 400)
+            _fail(h, "header-name", 400)
+            return
         name_end: int = i
         vs: int = i + 1
         while vs < ce and (buf[vs] == 32 or buf[vs] == 9):
@@ -219,14 +234,16 @@ def _parse_headers(buf: list[int], pos: int, end: int, limits: Limits, h: Head, 
         while k < ve:
             c: int = buf[k]
             if c == 127 or (c < 32 and c != 9):
-                return _fail(h, "header-value", 400)
+                _fail(h, "header-value", 400)
+                return
             k += 1
         count += 1
         if count > limits.max_headers:
-            return _fail(h, "too-many-headers", 431)
-        h.headers.add(src.piece(p, name_end), src.piece(vs, ve))
+            _fail(h, "too-many-headers", 431)
+            return
+        h.headers.add(src.piece(buf, p, name_end), src.piece(buf, vs, ve))
         p = lf + 1
-    return _fail(h, "syntax", 400)
+    _fail(h, "syntax", 400)
 
 
 def parse_request_head(buf: list[int], start: int, limits: Limits) -> Head:
@@ -241,38 +258,47 @@ def parse_request_head(buf: list[int], start: int, limits: Limits) -> Head:
     end: int = find_head_end(buf, start, start)
     if end < 0:
         if len(buf) - start > limits.max_head_bytes:
-            return _fail(h, "head-too-large", 431)
+            _fail(h, "head-too-large", 431)
+            return h
         return h
     if end - start > limits.max_head_bytes:
-        return _fail(h, "head-too-large", 431)
+        _fail(h, "head-too-large", 431)
+        return h
     lf: int = _line_end(buf, start)
     ce: int = _content_end(buf, start, lf)
     if ce - start > limits.max_line_bytes:
-        return _fail(h, "request-line-too-long", 414)
+        _fail(h, "request-line-too-long", 414)
+        return h
     i: int = start
     while i < ce and is_token_byte(buf[i]):
         i += 1
     if i == start or i >= ce or buf[i] != 32:
-        return _fail(h, "method", 400)
+        _fail(h, "method", 400)
+        return h
     src: _Src = _Src(buf, start, end)
-    h.method = src.piece(start, i)
+    h.method = src.piece(buf, start, i)
     ts: int = i + 1
     j: int = ts
     while j < ce and buf[j] != 32:
         b: int = buf[j]
         if b < 32 or b == 127:
-            return _fail(h, "target", 400)
+            _fail(h, "target", 400)
+            return h
         j += 1
     if j == ts or j >= ce:
-        return _fail(h, "syntax", 400)
-    h.target = src.piece(ts, j)
+        _fail(h, "syntax", 400)
+        return h
+    h.target = src.piece(buf, ts, j)
     v: int = _parse_version(buf, j + 1, ce)
     if v == -1:
-        return _fail(h, "syntax", 400)
+        _fail(h, "syntax", 400)
+        return h
     if v == -2:
-        return _fail(h, "version", 505)
+        _fail(h, "version", 505)
+        return h
     h.minor = v
-    return _parse_headers(buf, lf + 1, end, limits, h, src)
+    _parse_headers(buf, lf + 1, end, limits, h, src)
+    return h
 
 
 def parse_response_head(buf: list[int], start: int, limits: Limits) -> Head:
@@ -281,49 +307,61 @@ def parse_response_head(buf: list[int], start: int, limits: Limits) -> Head:
     end: int = find_head_end(buf, start, start)
     if end < 0:
         if len(buf) - start > limits.max_head_bytes:
-            return _fail(h, "head-too-large", 431)
+            _fail(h, "head-too-large", 431)
+            return h
         return h
     if end - start > limits.max_head_bytes:
-        return _fail(h, "head-too-large", 431)
+        _fail(h, "head-too-large", 431)
+        return h
     lf: int = _line_end(buf, start)
     ce: int = _content_end(buf, start, lf)
     if ce - start > limits.max_line_bytes:
-        return _fail(h, "status-line-too-long", 431)
+        _fail(h, "status-line-too-long", 431)
+        return h
     if ce - start < 12:
-        return _fail(h, "syntax", 400)
+        _fail(h, "syntax", 400)
+        return h
     src: _Src = _Src(buf, start, end)
     v: int = _parse_version(buf, start, start + 8)
     if v == -1:
-        return _fail(h, "syntax", 400)
+        _fail(h, "syntax", 400)
+        return h
     if v == -2:
-        return _fail(h, "version", 505)
+        _fail(h, "version", 505)
+        return h
     h.minor = v
     if buf[start + 8] != 32:
-        return _fail(h, "syntax", 400)
+        _fail(h, "syntax", 400)
+        return h
     code: int = 0
     k: int = 0
     while k < 3:
         d: int = buf[start + 9 + k]
         if d < 48 or d > 57:
-            return _fail(h, "status", 400)
+            _fail(h, "status", 400)
+            return h
         code = code * 10 + d - 48
         k += 1
     if code < 100:
-        return _fail(h, "status", 400)
+        _fail(h, "status", 400)
+        return h
     h.code = code
     rs: int = start + 12
     if rs < ce:
         if buf[rs] != 32:
-            return _fail(h, "status", 400)
+            _fail(h, "status", 400)
+            return h
         rs += 1
         q: int = rs
         while q < ce:
             c: int = buf[q]
             if c == 127 or (c < 32 and c != 9):
-                return _fail(h, "reason", 400)
+                _fail(h, "reason", 400)
+                return h
             q += 1
-        h.reason = src.piece(rs, ce)
-    return _parse_headers(buf, lf + 1, end, limits, h, src)
+        h.reason = src.piece(buf, rs, ce)
+    _parse_headers(buf, lf + 1, end, limits, h, src)
+    return h
 
 
 def parse_content_length(headers: Headers, max_value: int) -> int:
@@ -335,7 +373,8 @@ def parse_content_length(headers: Headers, max_value: int) -> int:
         return -1
     value: int = -1
     for line in lines:
-        for part in line.split(","):
+        pieces: list[str] = line.split(",")
+        for part in pieces:
             t: str = trim_ows(part)
             if len(t) == 0 or len(t) > 18:
                 if len(t) > 18:
@@ -362,8 +401,10 @@ def parse_content_length(headers: Headers, max_value: int) -> int:
 def transfer_codings(headers: Headers) -> list[str]:
     """Lower-case transfer codings from every Transfer-Encoding line, in order."""
     out: list[str] = []
-    for line in headers.get_all("transfer-encoding"):
-        for part in line.split(","):
+    lines: list[str] = headers.get_all("transfer-encoding")
+    for line in lines:
+        pieces: list[str] = line.split(",")
+        for part in pieces:
             t: str = ascii_lower(trim_ows(part))
             if len(t) > 0:
                 out.append(t)
@@ -509,7 +550,9 @@ class ChunkDecoder:
     line: list[int]
     trailer_bytes: int
     trailers: Headers
-    limits: Limits
+    max_body: int
+    max_ext: int
+    max_trailer: int
     out: list[int]
 
     def __init__(self, limits: Limits) -> None:
@@ -526,7 +569,9 @@ class ChunkDecoder:
         self.line = []
         self.trailer_bytes = 0
         self.trailers = Headers()
-        self.limits = limits
+        self.max_body = limits.max_body_bytes
+        self.max_ext = limits.max_chunk_ext_bytes
+        self.max_trailer = limits.max_trailer_bytes
 
     def _fail(self, error: str, status: int) -> None:
         self.state = CHUNK_ERROR
@@ -541,7 +586,7 @@ class ChunkDecoder:
             self.state = CHUNK_TRAILERS
             self.line = []
             return
-        if self.total + self.size > self.limits.max_body_bytes:
+        if self.total + self.size > self.max_body:
             self._fail("body-too-large", 413)
             return
         self.left = self.size
@@ -549,7 +594,7 @@ class ChunkDecoder:
 
     def take_out(self) -> list[int]:
         """Decoded payload produced since the last call."""
-        data: list[int] = self.out
+        data: list[int] = self.out[0:len(self.out)]
         self.out = []
         return data
 
@@ -606,7 +651,7 @@ class ChunkDecoder:
                     self._fail("chunk-extension", 400)
                 else:
                     self.tail_len += 1
-                    if self.tail_len > self.limits.max_chunk_ext_bytes:
+                    if self.tail_len > self.max_ext:
                         self._fail("chunk-extension-too-long", 400)
                     elif b == 13:
                         self.saw_cr = True
@@ -635,7 +680,7 @@ class ChunkDecoder:
 
     def _trailer_byte(self, b: int) -> None:
         self.trailer_bytes += 1
-        if self.trailer_bytes > self.limits.max_trailer_bytes:
+        if self.trailer_bytes > self.max_trailer:
             self._fail("trailer-too-large", 431)
             return
         if b != 10:

@@ -82,8 +82,8 @@ def _limits(max_bytes: int, max_headers: int) -> Limits:
 def request_from_message(req: Request) -> HttpRequest:
     """Convert a ``Request`` to the ``str`` view."""
     out: HttpRequest = HttpRequest(req.method, req.target, req.version, req.headers.to_dict(), req.body_text())
-    out.body_bytes = req.body
-    out.header_lines = req.headers
+    out.body_bytes = req.body[0:len(req.body)]
+    out.header_lines = req.headers.copy()
     return out
 
 
@@ -93,8 +93,8 @@ def response_from_message(resp: Response) -> HttpResponse:
     if reason == "":
         reason = reason_phrase(resp.status)
     out: HttpResponse = HttpResponse(resp.status, reason, resp.headers.to_dict(), resp.body_text())
-    out.body_bytes = resp.body
-    out.header_lines = resp.headers
+    out.body_bytes = resp.body[0:len(resp.body)]
+    out.header_lines = resp.headers.copy()
     return out
 
 
