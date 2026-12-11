@@ -4,6 +4,19 @@ Public API and dependency map for **tigr-http**, checked against its package exp
 
 - Distribution/import identifiers: `tigr_http`
 
+## Capabilities
+
+Install with `daomai install tigr-http`. Imports: `tigr_http`. No external Tigr packages. Socket helpers use the built-in `net` module. Verified targets: Windows x64 and Linux x64. See the [consumer example](README.md#import).
+
+| Task | Public API | Source owner |
+| --- | --- | --- |
+| Register and resolve HTTP routes using literal, parameter or wildcard paths | `Router.add`, `Router.mount`, `Router.resolve` | `tigr_http/router.tg` |
+| Build requests and parse or serialize HTTP messages | `build_request`, `parse_request`, `parse_response`, `serialize_response` | `tigr_http/wire.tg` |
+| Run one client exchange or a finite sequential server loop | `request_once`, `serve_once`, `serve_routed_n` | `tigr_http/transport.tg` |
+| Compose bounded JSON response bodies | `json_string`, `json_array`, `json_object` | `tigr_http/json.tg` |
+
+The wire codec handles bounded HTTP/1.x messages. Socket helpers require a native build. Callers manage clients and listeners, TLS, redirects and connection pooling.
+
 ## Source ownership
 
 - `tigr_http/__init__.tg`
