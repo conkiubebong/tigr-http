@@ -1,0 +1,159 @@
+"""Client test program: talks to the Go server of tests/interop (url=http://127.0.0.1:PORT) and
+prints one line per check ("ok name" or "FAIL name: why"), then "done".
+"""
+
+import sys
+from tigr_net import now_ms
+from tigr_http.netclient import ClientConfig, ClientStream, Fetched, http_open, http_get, http_post
+from tigr_http.message import Request, Response
+from tigr_http._bytes import utf8, decode_all
+
+def report(name: str, ok: bool, why: str) -> int:
+    if ok:
+        print("ok " + name)
+        return 0
+    print("FAIL " + name + ": " + why)
+    return 1
+
+
+def flag_text(args: list[str], name: str) -> str:
+    for a in args:
+        if a.startswith(name + "="):
+            return a[len(name) + 1:]
+    return ""
+
+
+def adler(a: int, b: int, data: list[int]) -> list[int]:
+    i: int = 0
+    n: int = len(data)
+    while i < n:
+        stop: int = i + 3800
+        if stop > n:
+            stop = n
+        while i < stop:
+            a += data[i]
+            b += a
+            i += 1
+        a = a % 65521
+        b = b % 65521
+    out: list[int] = [a, b]
+    return out
+
+
+def pattern(offset: int, n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append((offset + i) % 251)
+        i += 1
+    return out
+
+
+def run(base: str, big: int, want_adler: int) -> int:
+    failures: int = 0
+    cfg: ClientConfig = ClientConfig()
+    f: Fetched = http_get(base + "/hello/tigr", cfg)
+    failures += report("client/get small", f.ok and f.response.status == 200 and f.response.body_text() == "hello tigr\n", f.error)
+    f2: Fetched = http_post(base + "/echo", "text/plain", utf8("posted body"), cfg)
+    failures += report("client/post echo", f2.ok and f2.response.body_text() == "posted body", f2.error)
+    f3: Fetched = http_get(base + "/redirect-not-followed", cfg)
+    failures += report("client/404", f3.ok and f3.response.status == 404, f3.error)
+    # download `big` bytes in pieces: nothing is held
+    s: ClientStream = http_open(base.replace("http://", ""), 5000, cfg)
+    req: Request = Request("GET", "/big/" + str(big))
+    req.headers.add("Host", "x")
+    t0: int = now_ms()
+    ok: bool = s.send_head(req, 0) and s.end_request() and s.read_head()
+    total: int = 0
+    a: int = 1
+    b: int = 0
+    pieces: int = 0
+    maxpiece: int = 0
+    while ok and not s.done:
+        piece: list[int] = s.read_data()
+        if len(piece) > maxpiece:
+            maxpiece = len(piece)
+        total += len(piece)
+        pieces += 1
+        st: list[int] = adler(a, b, piece)
+        a = st[0]
+        b = st[1]
+    el: int = now_ms() - t0
+    want_a: int = 0
+    failures += report("client/download streamed", s.ok and s.done and total == big and s.response.status == 200 and ((b * 65536 + a) % 4294967296) == want_adler and maxpiece <= 65536, "ok=" + str(s.ok) + " err=" + s.err + " total=" + str(total) + " pieces=" + str(pieces))
+    print("      downloaded " + str(total // 1000000) + " MB in " + str(el) + " ms")
+    s.close()
+    # upload with Content-Length from generated pieces
+    s2: ClientStream = http_open(base.replace("http://", ""), 5000, cfg)
+    r2: Request = Request("PUT", "/upload")
+    r2.headers.add("Host", "x")
+    sent: int = 0
+    ok2: bool = s2.send_head(r2, big)
+    t1: int = now_ms()
+    while ok2 and sent < big:
+        n: int = 65536
+        if n > big - sent:
+            n = big - sent
+        ok2 = s2.send_data(pattern(sent, n))
+        sent += n
+    ok2 = ok2 and s2.end_request() and s2.read_head()
+    body: list[int] = []
+    while ok2 and not s2.done:
+        part2: list[int] = s2.read_data()
+        body.extend(part2)
+    el2: int = now_ms() - t1
+    text2: str = decode_all(body)
+    failures += report("client/upload content-length", ok2 and s2.response.status == 200 and text2 == "bytes=" + str(big) + " adler=" + str(want_adler), "err=" + s2.err + " body=" + text2)
+    print("      uploaded " + str(big // 1000000) + " MB in " + str(el2) + " ms")
+    s2.close()
+    # upload chunked
+    s3: ClientStream = http_open(base.replace("http://", ""), 5000, cfg)
+    r3: Request = Request("PUT", "/upload")
+    r3.headers.add("Host", "x")
+    ok3: bool = s3.send_head(r3, -1)
+    sent3: int = 0
+    while ok3 and sent3 < big:
+        n3: int = 50000
+        if n3 > big - sent3:
+            n3 = big - sent3
+        ok3 = s3.send_data(pattern(sent3, n3))
+        sent3 += n3
+    ok3 = ok3 and s3.end_request() and s3.read_head()
+    body3: list[int] = []
+    while ok3 and not s3.done:
+        part3: list[int] = s3.read_data()
+        body3.extend(part3)
+    text3: str = decode_all(body3)
+    failures += report("client/upload chunked", ok3 and text3 == "bytes=" + str(big) + " adler=" + str(want_adler), "err=" + s3.err + " body=" + text3)
+    s3.close()
+    # keep-alive: two requests on one connection
+    s4: ClientStream = http_open(base.replace("http://", ""), 5000, cfg)
+    r4: Request = Request("GET", "/hello/one")
+    r4.headers.add("Host", "x")
+    c1: bool = s4.send_head(r4, 0) and s4.end_request() and s4.read_head()
+    while c1 and not s4.done:
+        s4.read_data()
+    reuse: bool = s4.reusable()
+    r5: Request = Request("GET", "/hello/two")
+    r5.headers.add("Host", "x")
+    c2: bool = reuse and s4.send_head(r5, 0) and s4.end_request() and s4.read_head()
+    body5: list[int] = []
+    while c2 and not s4.done:
+        part5: list[int] = s4.read_data()
+        body5.extend(part5)
+    text5: str = decode_all(body5)
+    failures += report("client/keep-alive", c1 and reuse and c2 and text5 == "hello two\n", "reuse=" + str(reuse) + " err=" + s4.err)
+    s4.close()
+    # a refused connection is an ordinary result
+    s5: ClientStream = http_open("127.0.0.1:1", 1000, cfg)
+    failures += report("client/connect refused", not s5.ok and s5.err != "", "ok")
+    print("done")
+    return failures
+
+
+args: list[str] = sys.argv
+big_n: int = 20000000
+bn: str = flag_text(args, "big")
+if bn != "":
+    big_n = int(bn)
+sys.exit(run(flag_text(args, "url"), big_n, int(flag_text(args, "adler"))))

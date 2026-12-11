@@ -1,0 +1,335 @@
+"""An HTTP/1.1 client over tigr-net sockets with streaming bodies in both directions.
+
+    s = http_open("127.0.0.1:8080", 5000, ClientConfig())      # connect (blocking, timeout in ms)
+    req = Request("PUT", "/upload/big")
+    req.headers.add("Host", "127.0.0.1:8080")
+    s.send_head(req, 100000000)             # Content-Length 100000000; -1 sends chunked
+    while more:
+        s.send_data(piece)                  # any pieces, from a file or a generator
+    s.end_request()
+    if s.read_head():                       # the status line and headers (1xx are skipped)
+        print(s.response.status)
+        piece = s.read_data()               # next piece of the body; empty and s.done when finished
+    s.close()
+
+``read_data`` returns the body in pieces of at most 64 KiB as they arrive, so a response of any
+size can be written to a file without being held. ``http_get`` and ``http_post`` collect small
+responses in memory (bounded by ``cfg.max_body_bytes``). A failure sets ``s.err`` (text) and ``s.ok``
+false. Calls block up to ``cfg.timeout_ms`` per read or write. Plain functions and concrete classes: builds for
+windows-x64 and linux-x64 (put the one-line ``tigr_net_sys.tg`` of tigr-net next to the program on Linux).
+
+The connection layer is a ``tigr_net.Conn``; for TLS use ``tigr-tls`` ``tls_net.tls_dial`` and the
+sans-IO ``ClientSession`` (``tigr_http.client``) with the bytes it moves, or wait for ``http_open`` to take a
+dialer.
+"""
+
+from tigr_net import Conn, dial, now_ms, err_name
+from tigr_net import NET_E_TIMEOUT, NET_E_EOF, NET_E_WOULDBLOCK
+from tigr_http.client import split_url, Target
+from tigr_http.conn import ClientConn, Event, EV_NEED_DATA, EV_HEAD, EV_DATA, EV_END, EV_ERROR, EV_INFO, EV_CLOSED
+from tigr_http.headers import Headers
+from tigr_http.message import Limits, Request, Response
+from tigr_http._bytes import append_bytes
+
+_CHUNK: int = 65536
+
+
+def _zeros(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+
+def _zeros_int(n: int) -> list[int]:
+    out: list[int] = [0 for i in range(n)]
+    return out
+
+
+class ClientConfig:
+    """Settings of a client connection. Times in milliseconds, sizes in bytes."""
+
+    timeout_ms: int
+    max_head_bytes: int
+    max_body_bytes: int
+    max_headers: int
+
+    def __init__(self) -> None:
+        self.timeout_ms = 30000
+        self.max_head_bytes = 65536
+        self.max_body_bytes = 10485760
+        self.max_headers = 100
+
+    def make_limits(self) -> Limits:
+        return Limits(self.max_head_bytes, self.max_headers, self.max_body_bytes)
+
+
+class ClientStream:
+    """One client connection. ``response`` holds the head after ``read_head``; ``done`` is
+    true when the whole body was read; ``reusable()`` tells whether another request may follow."""
+
+    conn: Conn
+    cc: ClientConn
+    timeout_ms: int
+    rbuf: list[u8]
+    wbuf: list[u8]
+    ok: bool
+    err: str
+    response: Response
+    done: bool
+    sending_chunked: bool
+    left_to_send: int
+    trailers: Headers
+    body_bytes: int
+
+    def __init__(self, conn: Conn, limits: Limits, timeout_ms: int) -> None:
+        cerr: int = conn.err
+        self.cc = ClientConn(limits)
+        self.conn = conn
+        self.timeout_ms = timeout_ms
+        self.rbuf = _zeros(_CHUNK)
+        self.wbuf = _zeros(_CHUNK)
+        self.ok = cerr == 0
+        self.err = ""
+        self.response = Response(0)
+        self.done = False
+        self.sending_chunked = False
+        self.left_to_send = 0
+        self.trailers = Headers()
+        self.body_bytes = 0
+        if cerr != 0:
+            self.err = "connect failed: " + err_name(cerr)
+
+    def _fail(self, text: str) -> None:
+        self.ok = False
+        if self.err == "":
+            self.err = text
+
+    def _write_all(self, data: list[int]) -> bool:
+        if not self.ok or len(data) == 0:
+            return self.ok
+        pos: int = 0
+        n: int = len(data)
+        while pos < n:
+            take: int = n - pos
+            if take > _CHUNK:
+                take = _CHUNK
+            i: int = 0
+            while i < take:
+                self.wbuf[i] = u8(data[pos + i])
+                i += 1
+            self.conn.set_write_deadline(self.timeout_ms)
+            w: int = self.conn.write(self.wbuf, 0, take)
+            if w < 0:
+                self._fail("write failed: " + err_name(w))
+                return False
+            pos += take
+        return True
+
+    def _read_some(self) -> int:
+        """Read once into the connection state; returns bytes read, 0 at end of stream, -1 on failure."""
+        self.conn.set_read_deadline(self.timeout_ms)
+        n: int = self.conn.read(self.rbuf, 0, _CHUNK)
+        if n < 0:
+            self._fail("read failed: " + err_name(n))
+            return -1
+        if n == 0:
+            self.cc.receive_eof()
+            return 0
+        data: list[int] = _zeros_int(n)
+        i: int = 0
+        while i < n:
+            data[i] = int(self.rbuf[i])
+            i += 1
+        self.cc.receive(data)
+        return n
+
+    def send_head(self, req: Request, length: int) -> bool:
+        """Send the request line and headers. ``length`` >= 0 declares the body size
+        (``Content-Length``); -1 sends the body chunked. Follow with ``send_data`` and
+        ``end_request`` (a request without a body: ``length`` 0, then ``end_request``)."""
+        if not self.ok:
+            return False
+        self.done = False
+        self.response = Response(0)
+        self.body_bytes = 0
+        out: list[int] = []
+        if length >= 0:
+            if length > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH":
+                req.headers.set("Content-Length", str(length))
+            self.left_to_send = length
+            out = self.cc.send_request_head_length(req, length)
+            self.sending_chunked = False
+        else:
+            out = self.cc.send_request_head(req)
+            self.sending_chunked = True
+        if len(out) == 0:
+            self._fail("invalid request")
+            return False
+        return self._write_all(out)
+
+    def send_data(self, data: list[int]) -> bool:
+        """A piece of the request body."""
+        if self.sending_chunked:
+            return self._write_all(self.cc.send_request_data(data))
+        if len(data) > self.left_to_send:
+            self._fail("more body than declared")
+            return False
+        self.left_to_send -= len(data)
+        return self._write_all(data)
+
+    def end_request(self) -> bool:
+        """The request body is complete."""
+        if self.sending_chunked:
+            self.sending_chunked = False
+            return self._write_all(self.cc.send_request_end(Headers()))
+        if self.left_to_send != 0:
+            self._fail("less body than declared")
+            return False
+        return self.ok
+
+    def read_head(self) -> bool:
+        """Wait for the response head (``response``, without a body). Interim 1xx responses are skipped."""
+        while self.ok:
+            e: Event = self.cc.poll()
+            k: int = e.kind
+            if k == EV_HEAD:
+                self.response = e.response.copy()
+                return True
+            if k == EV_INFO:
+                continue
+            if k == EV_ERROR:
+                self._fail("response: " + e.error)
+                return False
+            if k == EV_NEED_DATA:
+                if self._read_some() < 0:
+                    return False
+                continue
+            if k == EV_CLOSED:
+                self._fail("connection closed")
+                return False
+        return False
+
+    def read_data(self) -> list[int]:
+        """The next piece of the response body; an empty list with ``done`` true at the end
+        (or with ``ok`` false after a failure)."""
+        while self.ok and not self.done:
+            e: Event = self.cc.poll()
+            k: int = e.kind
+            if k == EV_DATA:
+                self.body_bytes += len(e.data)
+                return e.data[0:len(e.data)]
+            if k == EV_END:
+                self.done = True
+                self.trailers = e.trailers.copy()
+                break
+            if k == EV_ERROR:
+                self._fail("response body: " + e.error)
+                break
+            if k == EV_NEED_DATA:
+                if self._read_some() < 0:
+                    break
+                continue
+            if k == EV_CLOSED:
+                self._fail("connection closed")
+                break
+        return []
+
+    def reusable(self) -> bool:
+        return self.ok and self.done and self.cc.reusable()
+
+    def close(self) -> None:
+        if not self.conn.closed:
+            self.conn.close()
+
+
+def http_open(addr: str, timeout_ms: int, cfg: ClientConfig) -> ClientStream:
+    """Connect to ``host:port`` and make a client. Check ``ok``."""
+    c: Conn = dial(addr, timeout_ms)
+    s: ClientStream = ClientStream(c, cfg.make_limits(), cfg.timeout_ms)
+    return s
+
+
+class Fetched:
+    """What ``http_get`` and ``http_post`` return: ``ok`` and the whole ``response``, or ``error``."""
+
+    ok: bool
+    error: str
+    response: Response
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.error = ""
+        self.response = Response(0)
+
+
+def _collect(s: ClientStream, cfg: ClientConfig) -> Fetched:
+    f: Fetched = Fetched()
+    if not s.read_head():
+        f.error = s.err
+        return f
+    f.response = s.response.copy()
+    total: int = 0
+    while not s.done and s.ok:
+        piece: list[int] = s.read_data()
+        total += len(piece)
+        if total > cfg.max_body_bytes:
+            f.error = "response body too large"
+            return f
+        append_bytes(f.response.body, piece)
+    if not s.ok:
+        f.error = s.err
+        return f
+    f.ok = True
+    return f
+
+
+def http_get(url: str, cfg: ClientConfig) -> Fetched:
+    """GET an ``http://`` URL and collect the body (up to ``cfg.max_body_bytes``)."""
+    t: Target = split_url(url)
+    f: Fetched = Fetched()
+    if not t.ok or t.scheme != "http":
+        f.error = "unsupported url"
+        return f
+    s: ClientStream = http_open(t.host + ":" + str(t.port), cfg.timeout_ms, cfg)
+    if not s.ok:
+        f.error = s.err
+        return f
+    req: Request = Request("GET", t.path)
+    req.headers.add("Host", t.authority())
+    req.headers.add("User-Agent", "tigr-http")
+    req.headers.add("Connection", "close")
+    if not s.send_head(req, 0) or not s.end_request():
+        f.error = s.err
+        s.close()
+        return f
+    g: Fetched = _collect(s, cfg)
+    s.close()
+    return g
+
+
+def http_post(url: str, content_type: str, body: list[int], cfg: ClientConfig) -> Fetched:
+    """POST ``body`` to an ``http://`` URL and collect the response."""
+    t: Target = split_url(url)
+    f: Fetched = Fetched()
+    if not t.ok or t.scheme != "http":
+        f.error = "unsupported url"
+        return f
+    s: ClientStream = http_open(t.host + ":" + str(t.port), cfg.timeout_ms, cfg)
+    if not s.ok:
+        f.error = s.err
+        return f
+    req: Request = Request("POST", t.path)
+    req.headers.add("Host", t.authority())
+    req.headers.add("User-Agent", "tigr-http")
+    req.headers.add("Content-Type", content_type)
+    req.headers.add("Connection", "close")
+    if not s.send_head(req, len(body)) or not s.send_data(body) or not s.end_request():
+        f.error = s.err
+        s.close()
+        return f
+    g: Fetched = _collect(s, cfg)
+    s.close()
+    return g

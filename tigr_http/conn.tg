@@ -514,6 +514,14 @@ class ClientConn:
         self.sending_chunked = True
         return serialize_request_head(req, -1, True)
 
+    def send_request_head_length(self, req: Request, length: int) -> list[int]:
+        """Start a request whose body is ``length`` bytes, sent next as raw bytes (the
+        caller writes them). A ``Content-Length`` header of ``req`` is used as it is."""
+        if self.phase != PH_RESPOND or check_request(req) != "":
+            return []
+        self._begin(req)
+        return serialize_request_head(req, length, False)
+
     def send_request_data(self, data: list[int]) -> list[int]:
         if not self.sending_chunked:
             return []

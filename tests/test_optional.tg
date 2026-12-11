@@ -1,0 +1,167 @@
+"""Tests of the optional modules: negotiate (pure), gzip (tigr-compression), cookies (tigr-cookie).
+Run with the dependencies on the path; see tests/run_tests.ps1."""
+
+import sys
+from tigr_http.message import Request, Response, text_response
+from tigr_http.negotiate import accepts_encoding, encoding_quality, compressible_type
+from tigr_http.gzip import compress_response, GzipStream, gunzip_body, gunzip_request, start_gzip_stream, wants_gzip
+from tigr_http.cookies import request_cookies, request_cookie, set_cookie, delete_cookie, response_cookies, jar_apply, jar_store
+from tigr_http._bytes import utf8, decode_all
+from cookie import Cookie, CookieJar, PublicSuffixList
+
+failures: int = 0
+checks: int = 0
+
+
+def check(ok: bool, name: str) -> None:
+    global failures
+    global checks
+    checks += 1
+    if not ok:
+        failures += 1
+        print("FAIL " + name)
+
+
+def req_with(accept: str) -> Request:
+    r: Request = Request("GET", "/x")
+    if accept != "":
+        r.headers.add("Accept-Encoding", accept)
+    return r
+
+
+def negotiation() -> None:
+    check(encoding_quality("gzip, deflate", "gzip") == 1000, "q default")
+    check(encoding_quality("gzip;q=0.5, identity", "gzip") == 500, "q 0.5")
+    check(encoding_quality("gzip;q=0", "gzip") == 0, "q 0")
+    check(encoding_quality("*;q=0.1", "gzip") == 100, "star")
+    check(encoding_quality("gzip;q=0, *", "gzip") == 0, "exact beats star")
+    check(encoding_quality("br", "gzip") == -1, "unmentioned")
+    check(encoding_quality("GZIP ; Q=0.25", "gzip") == 250, "case and spaces")
+    check(encoding_quality("gzip;q=1.000", "gzip") == 1000, "q 1.000")
+    check(encoding_quality("gzip;q=0.0005", "gzip") == 0, "q below resolution")
+    r1: Request = req_with("gzip")
+    r2: Request = req_with("gzip;q=0")
+    r3: Request = req_with("")
+    r4: Request = req_with("deflate, *")
+    check(accepts_encoding(r1, "gzip") and not accepts_encoding(r2, "gzip") and not accepts_encoding(r3, "gzip") and accepts_encoding(r4, "gzip"), "accepts_encoding")
+    check(compressible_type("text/html; charset=utf-8") and compressible_type("application/json") and compressible_type("application/ld+json") and not compressible_type("image/png") and not compressible_type("application/zip"), "compressible_type")
+
+
+def big_text() -> str:
+    parts: list[str] = []
+    i: int = 0
+    while i < 200:
+        parts.append("<li>line number " + str(i) + " of a compressible page</li>\n")
+        i += 1
+    return "".join(parts)
+
+
+def gzip_checks() -> None:
+    req: Request = req_with("gzip")
+    resp: Response = text_response(200, big_text(), "text/html; charset=utf-8")
+    plain_len: int = len(resp.body)
+    resp.headers.add("ETag", "\"abc\"")
+    did: bool = compress_response(req, resp)
+    check(did and resp.headers.get("Content-Encoding") == "gzip" and len(resp.body) < plain_len, "compressed")
+    check(resp.headers.get("ETag") == "W/\"abc\"" and resp.headers.has_token("Vary", "Accept-Encoding"), "weak etag and vary")
+    check(not resp.headers.has("Content-Length"), "length removed")
+    back: list[int] = gunzip_body(resp.body, 1000000)
+    check(len(back) == plain_len and decode_all(back) == big_text(), "round trip")
+    # not when the client does not accept, small, wrong type, already encoded, partial
+    r2: Response = text_response(200, big_text(), "text/html")
+    check(not compress_response(req_with(""), r2) and r2.headers.has_token("Vary", "Accept-Encoding"), "client without gzip: vary only")
+    r3: Response = text_response(200, "tiny", "text/html")
+    check(not compress_response(req, r3), "too small")
+    r4: Response = text_response(200, big_text(), "image/png")
+    check(not compress_response(req, r4) and not r4.headers.has("Vary"), "image type")
+    r5: Response = text_response(200, big_text(), "text/html")
+    r5.headers.add("Content-Encoding", "br")
+    check(not compress_response(req, r5), "already encoded")
+    r6: Response = text_response(206, big_text(), "text/html")
+    check(not compress_response(req, r6), "partial content")
+    r7: Response = text_response(200, big_text(), "text/html")
+    r7.headers.add("Cache-Control", "public, no-transform")
+    check(not compress_response(req, r7), "no-transform")
+    # incompressible body is left alone
+    noise: list[int] = []
+    x: int = 12345
+    i: int = 0
+    while i < 600:
+        x = (x * 1103515245 + 12345) % 2147483648
+        noise.append((x >> 16) & 255)
+        i += 1
+    r8: Response = Response(200)
+    r8.headers.add("Content-Type", "text/plain")
+    r8.body = noise
+    check(not compress_response(req, r8) and len(r8.body) == 600, "does not grow")
+    # streaming
+    gs: GzipStream = GzipStream(6)
+    wire: list[int] = []
+    pieces: list[str] = [big_text(), "tail of the stream"]
+    for pc in pieces:
+        part: list[int] = gs.feed(utf8(pc))
+        for b in part:
+            wire.append(b)
+    syncd: list[int] = gs.sync()
+    for b2 in syncd:
+        wire.append(b2)
+    last: list[int] = gs.finish()
+    for b3 in last:
+        wire.append(b3)
+    check(decode_all(gunzip_body(wire, 1000000)) == big_text() + "tail of the stream", "stream round trip")
+    # request bodies and the bomb limit
+    rq: Request = Request("POST", "/x")
+    rq.headers.add("Content-Encoding", "gzip")
+    rq.body = resp.body[0:len(resp.body)]
+    check(gunzip_request(rq, 1000000) and len(rq.body) == plain_len and not rq.headers.has("Content-Encoding"), "gunzip_request")
+    rq2: Request = Request("POST", "/x")
+    rq2.headers.add("Content-Encoding", "gzip")
+    rq2.body = resp.body[0:len(resp.body)]
+    check(not gunzip_request(rq2, 1000), "bomb limit refuses")
+    rq3: Request = Request("POST", "/x")
+    rq3.headers.add("Content-Encoding", "gzip")
+    rq3.body = [1, 2, 3, 4]
+    check(not gunzip_request(rq3, 1000), "corrupt refused")
+
+
+def cookie_checks() -> None:
+    r: Request = Request("GET", "/x")
+    r.headers.add("Cookie", "a=1; b=2")
+    r.headers.add("Cookie", "c=3")
+    cs: list[Cookie] = request_cookies(r)
+    check(len(cs) == 3 and cs[0].name == "a" and cs[2].value == "3", "request_cookies")
+    check(request_cookie(r, "b") == "2" and request_cookie(r, "zz") == "", "request_cookie")
+    resp: Response = Response(200)
+    c: Cookie = Cookie("sid", "xyz")
+    c.path = "/"
+    c.http_only = True
+    c.secure = True
+    c.max_age = 3600
+    c.same_site = "Lax"
+    set_cookie(resp, c)
+    delete_cookie(resp, "old")
+    lines: list[str] = resp.headers.get_all("Set-Cookie")
+    check(len(lines) == 2 and lines[0] == "sid=xyz; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax", "set_cookie " + lines[0])
+    check(lines[1] == "old=; Path=/; Max-Age=0", "delete_cookie " + lines[1])
+    got: list[Cookie] = response_cookies(resp)
+    check(len(got) == 2 and got[0].name == "sid" and got[0].http_only, "response_cookies")
+    # a jar between two exchanges
+    psl: PublicSuffixList = PublicSuffixList()
+    jar: CookieJar = CookieJar(psl)
+    r1: Response = Response(200)
+    r1.headers.add("Set-Cookie", "token=abc; Path=/; Max-Age=600")
+    jar_store(jar, "http://example.com/login", r1, 1000)
+    r2: Request = Request("GET", "/home")
+    jar_apply(jar, "http://example.com/home", r2, 1100)
+    check(r2.headers.get("Cookie") == "token=abc", "jar round trip " + r2.headers.get("Cookie"))
+    r3: Request = Request("GET", "/home")
+    jar_apply(jar, "http://example.com/home", r3, 5000)
+    check(not r3.headers.has("Cookie"), "expired cookie not sent")
+
+
+negotiation()
+gzip_checks()
+cookie_checks()
+print("optional modules: " + str(checks) + " checks, " + str(failures) + " failures")
+if failures > 0:
+    sys.exit(1)

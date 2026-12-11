@@ -42,8 +42,10 @@ if (-not $NoWindows) {
     Write-Host "== windows-x64"
     & $Daomai build --strict --release --path . --path $Net --path $Fs --path $Win32 --path $Mime tests/net_srv.tg -o "$work\net_srv.exe"
     if ($LASTEXITCODE -ne 0) { throw "server build failed (strict)" }
+    & $Daomai build --strict --release --path . --path $Net tests/net_cli.tg -o "$work\net_cli.exe"
+    if ($LASTEXITCODE -ne 0) { throw "client build failed (strict)" }
     Build-Client "windows" "$work\client.exe"
-    & "$work\client.exe" -server "$work\net_srv.exe" -dir "$work\run-win" -big $Big
+    & "$work\client.exe" -server "$work\net_srv.exe" -client "$work\net_cli.exe" -dir "$work\run-win" -big $Big
     if ($LASTEXITCODE -ne 0) { $failed++ }
 }
 if ($Linux) {
@@ -55,9 +57,13 @@ if ($Linux) {
     [IO.File]::WriteAllText("$lin\tigr_net_sys.tg", "from tigr_net.linux.sys import *`n", (New-Object Text.UTF8Encoding($false)))
     & $Daomai build --strict --release --target linux-x64 --path $lin --path $root --path $Net --path $Fs --path $Mime "$lin\net_srv.tg" -o "$lin\net_srv"
     if ($LASTEXITCODE -ne 0) { throw "linux server build failed" }
+    $csrc = [IO.File]::ReadAllText((Join-Path $root "tests/net_cli.tg"))
+    [IO.File]::WriteAllText("$lin\net_cli.tg", $csrc, (New-Object Text.UTF8Encoding($false)))
+    & $Daomai build --strict --release --target linux-x64 --path $lin --path $root --path $Net "$lin\net_cli.tg" -o "$lin\net_cli"
+    if ($LASTEXITCODE -ne 0) { throw "linux client build failed" }
     Build-Client "linux" "$lin\client"
     $w = "/mnt/" + $lin.Substring(0, 1).ToLower() + $lin.Substring(2).Replace("\", "/")
-    wsl.exe -- bash -c "chmod +x $w/net_srv $w/client; rm -rf /tmp/tigr_http_interop; $w/client -server $w/net_srv -dir /tmp/tigr_http_interop -big $Big"
+    wsl.exe -- bash -c "chmod +x $w/net_srv $w/net_cli $w/client; rm -rf /tmp/tigr_http_interop; $w/client -server $w/net_srv -client $w/net_cli -dir /tmp/tigr_http_interop -big $Big"
     if ($LASTEXITCODE -ne 0) { $failed++ }
 }
 Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

@@ -42,16 +42,19 @@ class Mux(Handler):
     router: Router
     handlers: list[Handler]
     fallback: Handler
+    reserved: int
 
     def __init__(self) -> None:
         self.router = Router()
         self.handlers = []
         self.fallback = NotFound()
+        self.reserved = 0
 
     def handle(self, method: str, pattern: str, handler: Handler) -> bool:
         """Register ``handler``; false for an invalid or conflicting pattern."""
-        if not self.router.add(method, pattern, len(self.handlers)):
+        if not self.router.add(method, pattern, self.reserved):
             return False
+        self.reserved += 1
         self.handlers.append(handler)
         return True
 
@@ -67,6 +70,17 @@ class Mux(Handler):
     def delete(self, pattern: str, handler: Handler) -> bool:
         return self.handle("DELETE", pattern, handler)
 
+    def route(self, method: str, pattern: str) -> int:
+        """The ownership-checker friendly way to register: add the route and get the index its
+        handler must have in ``handlers`` (append the handler with ``mux.handlers.append(h)``
+        in the same order). -1 for an invalid or conflicting pattern. ``handle`` and its
+        shortcuts cannot pass ``--strict`` (a method cannot take ownership of an argument)."""
+        id: int = self.reserved
+        if not self.router.add(method, pattern, id):
+            return -1
+        self.reserved += 1
+        return id
+
     def set_not_found(self, handler: Handler) -> None:
         self.fallback = handler
 
@@ -74,7 +88,9 @@ class Mux(Handler):
         m: RouteMatch = self.router.resolve(req.method, req.path())
         if m.status == 200:
             req.params = m.params
-            return self.handlers[m.handler_id].serve(req)
+            if m.handler_id < len(self.handlers):
+                return self.handlers[m.handler_id].serve(req)
+            return text_response(500, "500 handler missing\n")
         if m.status == 405:
             r: Response = text_response(405, "405 method not allowed\n")
             r.headers.add("Allow", m.allow)

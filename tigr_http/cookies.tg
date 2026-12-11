@@ -1,0 +1,84 @@
+"""Cookies for servers and clients, on tigr-cookie.
+
+Server side:
+
+    for c in request_cookies(req): ...             # parsed ``Cookie`` headers
+    v = request_cookie(req, "sid")                 # one value, "" when absent
+    set_cookie(resp, c)                            # adds a ``Set-Cookie`` line (Go ``http.SetCookie``)
+
+Client side (``CookieJar`` of tigr-cookie keeps them between requests):
+
+    jar_apply(jar, url, req, now)                  # adds the ``Cookie`` header for ``url``
+    jar_store(jar, url, resp, now)                 # stores the response's ``Set-Cookie`` lines
+
+``now`` is Unix seconds: no clock is read here.
+"""
+
+from cookie import Cookie, CookieJar, parse_cookie_header, cookie_header, parse_set_cookie, ok_cookie
+from tigr_http.message import Request, Response
+
+
+def request_cookies(req: Request) -> list[Cookie]:
+    """Every cookie of every ``Cookie`` header of ``req``, in order."""
+    out: list[Cookie] = []
+    lines: list[str] = req.headers.get_all("Cookie")
+    for line in lines:
+        got: list[Cookie] = parse_cookie_header(line)
+        rev: list[Cookie] = []
+        while len(got) > 0:
+            rev.append(got.pop())
+        while len(rev) > 0:
+            out.append(rev.pop())
+    return out
+
+
+def request_cookie(req: Request, name: str) -> str:
+    """The value of the first cookie called ``name``, or an empty string."""
+    lines: list[str] = req.headers.get_all("Cookie")
+    for line in lines:
+        got: list[Cookie] = parse_cookie_header(line)
+        for c in got:
+            if c.name == name:
+                return c.value
+    return ""
+
+
+def set_cookie(resp: Response, c: Cookie) -> None:
+    """Add ``Set-Cookie: <c>`` to ``resp`` (several calls add several lines)."""
+    resp.headers.add("Set-Cookie", c.to_set_cookie())
+
+
+def delete_cookie(resp: Response, name: str, path: str = "/") -> None:
+    """Ask the client to forget ``name``."""
+    c: Cookie = Cookie(name, "")
+    c.path = path
+    c.max_age = -1
+    resp.headers.add("Set-Cookie", c.to_set_cookie())
+
+
+def response_cookies(resp: Response) -> list[Cookie]:
+    """The cookies a response sets (parsed ``Set-Cookie`` lines; unusable lines are skipped)."""
+    out: list[Cookie] = []
+    lines: list[str] = resp.headers.get_all("Set-Cookie")
+    for line in lines:
+        c: Cookie = parse_set_cookie(line)
+        if ok_cookie(c):
+            out.append(c)
+        else:
+            skipped: list[Cookie] = []
+            skipped.append(c)
+    return out
+
+
+def jar_apply(jar: CookieJar, url: str, req: Request, now: int) -> None:
+    """Set the ``Cookie`` header of ``req`` from the jar for ``url`` (an existing one is replaced)."""
+    h: str = jar.cookie_header(url, now)
+    req.headers.remove("Cookie")
+    if h != "":
+        req.headers.add("Cookie", h)
+
+
+def jar_store(jar: CookieJar, url: str, resp: Response, now: int) -> None:
+    """Store the ``Set-Cookie`` lines of ``resp`` in the jar."""
+    lines: list[str] = resp.headers.get_all("Set-Cookie")
+    jar.set_cookies(url, lines, now)

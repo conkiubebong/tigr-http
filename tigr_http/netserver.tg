@@ -880,6 +880,24 @@ class HttpServer:
             return []
         return self.slots[p].sess.take_buffered()
 
+    def detach(self, conn_id: int) -> Conn:
+        """Hand the socket of ``conn_id`` to the caller (after a ``101`` response and ``take_upgraded``):
+        the server forgets the connection without closing it. The returned ``Conn`` has ``err`` -1
+        when the connection is unknown. Queued output is written first (up to one second)."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return Conn(-1, -1)
+        self.flush_blocking(conn_id, 1000)
+        p = self._find(conn_id)
+        if p < 0:
+            return Conn(-1, -1)
+        fd: int = self.slots[p].conn.fd
+        self.poller.remove(fd)
+        self.slots[p].conn.closed = True
+        self._remove(p)
+        out: Conn = Conn(fd, 0)
+        return out
+
     def flush_blocking(self, conn_id: int, timeout_ms: int) -> bool:
         """Write everything queued for ``conn_id`` now, waiting up to ``timeout_ms``."""
         deadline: int = now_ms() + timeout_ms

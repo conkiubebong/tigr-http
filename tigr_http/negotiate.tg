@@ -1,0 +1,91 @@
+"""Content negotiation helpers (RFC 9110 12.5): ``Accept-Encoding`` with quality values.
+
+Pure functions; no compression library is needed to decide.
+"""
+
+from tigr_http.message import Request, Response
+from tigr_http._bytes import trim_ows
+
+
+def _qvalue(params: list[str]) -> int:
+    """The quality of one list member in thousandths (1000 when absent, 0 when ``q=0``)."""
+    for p in params:
+        t: str = trim_ows(p).lower()
+        if t.startswith("q="):
+            v: str = t[2:]
+            n: int = 0
+            digits: int = 0
+            seen_dot: bool = False
+            frac: int = 0
+            for ch in v:
+                if ch == ".":
+                    seen_dot = True
+                elif ch >= "0" and ch <= "9":
+                    if not seen_dot:
+                        n = n * 10 + ord(ch) - 48
+                    elif frac < 3:
+                        n = n * 10 + ord(ch) - 48
+                        frac += 1
+                    digits += 1
+                else:
+                    return 0
+            if digits == 0:
+                return 0
+            if not seen_dot:
+                n = n * 1000
+            else:
+                while frac < 3:
+                    n = n * 10
+                    frac += 1
+            if n > 1000:
+                n = 1000
+            return n
+    return 1000
+
+
+def encoding_quality(accept: str, coding: str) -> int:
+    """The quality (0..1000) the ``Accept-Encoding`` value ``accept`` gives to ``coding``:
+    an exact member wins over ``*``; ``identity`` is acceptable unless excluded; -1 when
+    the header does not mention the coding at all (and has no ``*``)."""
+    items: list[str] = accept.split(",")
+    star: int = -1
+    exact: int = -1
+    for it in items:
+        parts: list[str] = it.split(";")
+        name: str = trim_ows(parts[0]).lower()
+        rest: list[str] = parts[1:]
+        q: int = _qvalue(rest)
+        if name == coding:
+            exact = q
+        elif name == "*":
+            star = q
+    if exact >= 0:
+        return exact
+    if star >= 0:
+        return star
+    if coding == "identity":
+        return 1
+    return -1
+
+
+def accepts_encoding(req: Request, coding: str) -> bool:
+    """True when the request allows ``coding`` (quality above 0)."""
+    value: str = req.headers.joined("Accept-Encoding")
+    if value == "":
+        return False
+    return encoding_quality(value, coding) > 0
+
+
+def compressible_type(content_type: str) -> bool:
+    """True for media types that gain from compression: text, JSON, XML, JavaScript,
+    SVG and a few more. Already compressed formats (images, archives, video) say no."""
+    t: str = content_type.lower()
+    semi: int = t.find(";")
+    if semi >= 0:
+        t = t[0:semi]
+    t = trim_ows(t)
+    if t.startswith("text/"):
+        return True
+    if t.endswith("+json") or t.endswith("+xml"):
+        return True
+    return t == "application/json" or t == "application/javascript" or t == "application/xml" or t == "application/x-javascript" or t == "image/svg+xml" or t == "application/wasm" or t == "application/manifest+json" or t == "application/xhtml+xml" or t == "application/rss+xml" or t == "application/atom+xml" or t == "application/x-ndjson"

@@ -24,6 +24,8 @@ from tigr_http.netserver import (
     SE_DATA,
     SE_END,
     SE_CLOSED,
+    SE_CIPHER,
+    SE_PLAIN,
 )
 from tigr_http.static_windows import serve_static, pump_files
 from tigr_http.router import Router, RouteMatch
@@ -260,6 +262,8 @@ def run_server(args: list[str]) -> int:
     cfg.max_stream_bytes = flag_value(args, "max_stream", 2147483647)
     cfg.max_head_bytes = flag_value(args, "max_head", 65536)
     cfg.max_requests_per_conn = flag_value(args, "max_reqs", 10000)
+    xor: bool = flag_value(args, "layer_xor", 0) == 1
+    cfg.layered = xor
     srv: HttpServer = http_listen("127.0.0.1:" + str(port), cfg)
     if not srv.ok():
         print("listen failed")
@@ -286,6 +290,12 @@ def run_server(args: list[str]) -> int:
         pump_gens(srv, gens)
         if srv.is_done():
             break
+        if ev.kind == SE_CIPHER:
+            xor_in(srv, ev.conn_id)
+            continue
+        if ev.kind == SE_PLAIN:
+            xor_out(srv, ev.conn_id)
+            continue
         if ev.kind == SE_NONE:
             continue
         if ev.kind == SE_CLOSED:
@@ -301,6 +311,30 @@ def run_server(args: list[str]) -> int:
             on_end(srv, ev, ups)
     print("bye")
     return 0
+
+
+def xor_bytes(data: list[int]) -> list[int]:
+    out: list[int] = []
+    for b in data:
+        out.append(b ^ 90)
+    return out
+
+
+def xor_in(srv: HttpServer, conn_id: int) -> None:
+    """The test transport layer: every byte of the socket is xor 0x5a. Ciphertext in, plaintext to the connection."""
+    raw: list[int] = srv.take_cipher_in(conn_id)
+    if len(raw) > 0:
+        plain: list[int] = xor_bytes(raw)
+        srv.feed_plain(conn_id, plain)
+    if srv.cipher_eof(conn_id):
+        srv.feed_plain_eof(conn_id)
+
+
+def xor_out(srv: HttpServer, conn_id: int) -> None:
+    plain: list[int] = srv.take_plain_out(conn_id)
+    if len(plain) > 0:
+        wire: list[int] = xor_bytes(plain)
+        srv.queue_cipher_out(conn_id, wire)
 
 
 def pump_gens(srv: HttpServer, gens: list[Gen]) -> None:

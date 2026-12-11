@@ -1,0 +1,136 @@
+"""gzip for HTTP bodies, on tigr-compression.
+
+    compress_response(req, resp)           # whole body in memory: sets Content-Encoding, Vary, length
+    gz = GzipStream(6)                     # a streamed response: feed pieces, send what comes back
+    gunzip_request(req, 1000000)           # Content-Encoding: gzip request body, with an output cap
+
+``compress_response`` follows what Go middleware and nginx do: only when the client accepts ``gzip``
+(``Accept-Encoding`` with quality above 0), the body is at least ``min_bytes``, the type is
+compressible, the response is not already encoded, not partial (206) and has no
+``Cache-Control: no-transform``; an ``ETag`` becomes weak, ``Vary: Accept-Encoding`` is added.
+
+Import this module only in programs that install tigr-compression (it needs tigr-deflate and
+tigr-bytesutil too). Note for long-running servers: tigr-deflate 0.2.0 and tigr-compression 0.2.0 do not
+pass ``daomai --strict`` (list operators, E0406); the compiler then treats every ``list[int]`` of the
+whole program as shared and the native runtime never frees it. See the README, "Compression".
+"""
+
+from compression_stream import gzip_encoder, gzip_decoder, GzipEncoder, GzipDecoder
+from tigr_http.message import Request, Response
+from tigr_http.negotiate import accepts_encoding, compressible_type
+from tigr_http._bytes import append_bytes
+
+
+def _weaken_etag(resp: Response) -> None:
+    if resp.headers.has("ETag"):
+        e: str = resp.headers.get("ETag")
+        if not e.startswith("W/"):
+            resp.headers.set("ETag", "W/" + e)
+
+
+def _add_vary(resp: Response, name: str) -> None:
+    if resp.headers.has_token("Vary", name) or resp.headers.has_token("Vary", "*"):
+        return
+    resp.headers.add("Vary", name)
+
+
+def wants_gzip(req: Request, resp: Response, min_bytes: int) -> bool:
+    """Whether ``compress_response`` would compress ``resp`` for ``req``."""
+    if resp.status != 200 and resp.status != 201 and resp.status != 203 and resp.status != 400 and resp.status != 404 and resp.status != 500:
+        return False
+    if len(resp.body) < min_bytes:
+        return False
+    if resp.headers.has("Content-Encoding") or resp.headers.has("Content-Range"):
+        return False
+    if resp.headers.has_token("Cache-Control", "no-transform"):
+        return False
+    if not compressible_type(resp.headers.get("Content-Type")):
+        return False
+    return accepts_encoding(req, "gzip")
+
+
+def compress_response(req: Request, resp: Response, min_bytes: int = 256, level: int = 6) -> bool:
+    """Compress the body of ``resp`` in place when appropriate (see the module note).
+    Returns true when it did. ``Vary: Accept-Encoding`` is added whenever the type is compressible,
+    so caches keep the two variants apart."""
+    if compressible_type(resp.headers.get("Content-Type")) and not resp.headers.has("Content-Encoding"):
+        _add_vary(resp, "Accept-Encoding")
+    if not wants_gzip(req, resp, min_bytes):
+        return False
+    enc: GzipEncoder = gzip_encoder(level)
+    packed: list[int] = enc.feed(resp.body)
+    tail: list[int] = enc.finish()
+    append_bytes(packed, tail)
+    if len(packed) >= len(resp.body):
+        return False
+    resp.body = packed
+    resp.headers.set("Content-Encoding", "gzip")
+    resp.headers.remove("Content-Length")
+    _weaken_etag(resp)
+    return True
+
+
+class GzipStream:
+    """Compresses a response that is sent in pieces. ``feed`` returns the bytes to send for a
+    piece (possibly none: the encoder buffers), ``finish`` the rest. ``sync`` flushes what is
+    buffered so a client sees it now (server-sent events, chat)."""
+
+    enc: GzipEncoder
+
+    def __init__(self, level: int = 6) -> None:
+        self.enc = gzip_encoder(level)
+
+    def feed(self, data: list[int]) -> list[int]:
+        return self.enc.feed(data)
+
+    def sync(self) -> list[int]:
+        return self.enc.flush(2)
+
+    def finish(self) -> list[int]:
+        return self.enc.finish()
+
+
+def start_gzip_stream(req: Request, resp: Response, level: int = 6) -> bool:
+    """Prepare ``resp`` for a streamed gzip body: sets the headers when the client accepts gzip and
+    the type is compressible. The caller then creates a ``GzipStream`` and sends chunked."""
+    if resp.headers.has("Content-Encoding") or not compressible_type(resp.headers.get("Content-Type")):
+        return False
+    _add_vary(resp, "Accept-Encoding")
+    if not accepts_encoding(req, "gzip"):
+        return False
+    resp.headers.set("Content-Encoding", "gzip")
+    resp.headers.remove("Content-Length")
+    _weaken_etag(resp)
+    return True
+
+
+def gunzip_body(data: list[int], max_bytes: int) -> list[int]:
+    """The decompressed bytes of a gzip body, or ``[-1]`` when it is corrupt or longer than
+    ``max_bytes`` once decompressed (a decompression bomb)."""
+    dec: GzipDecoder = gzip_decoder(max_bytes, True)
+    res: list[int] = _try_gunzip(dec, data)
+    return res
+
+
+def _try_gunzip(dec: GzipDecoder, data: list[int]) -> list[int]:
+    try:
+        out: list[int] = dec.feed(data)
+        dec.finish()
+        return out
+    except ValueError:
+        return [-1]
+
+
+def gunzip_request(req: Request, max_bytes: int) -> bool:
+    """Replace a ``Content-Encoding: gzip`` request body by its decompressed bytes (the header is
+    removed). False when the body is corrupt or would exceed ``max_bytes``; the request is then left alone."""
+    ce: str = req.headers.get("Content-Encoding").lower()
+    if ce != "gzip" and ce != "x-gzip":
+        return True
+    plain: list[int] = gunzip_body(req.body, max_bytes)
+    if len(plain) == 1 and plain[0] == -1:
+        return False
+    req.body = plain
+    req.headers.remove("Content-Encoding")
+    req.headers.remove("Content-Length")
+    return True

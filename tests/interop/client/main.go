@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"compress/gzip"
 	"crypto/sha256"
 	"flag"
@@ -31,6 +32,7 @@ var (
 	serverExe = flag.String("server", "", "path of the net_srv binary")
 	workDir   = flag.String("dir", "", "work directory (created)")
 	bigSize   = flag.Int64("big", 100000000, "size of the large transfers in bytes")
+	cliExe    = flag.String("client", "", "path of the net_cli binary (the Tigr client, tested against a Go server)")
 	basePort  = flag.Int("port", 18400, "first port to use")
 	only      = flag.String("only", "", "run only the tests whose name contains this")
 )
@@ -85,6 +87,7 @@ type server struct {
 	cmd  *exec.Cmd
 	port int
 	base string
+	xor  bool
 }
 
 func startServer(root, scratch string, port int, extra ...string) *server {
@@ -116,6 +119,15 @@ func (s *server) stop() {
 	done := make(chan struct{})
 	go func() { s.cmd.Wait(); close(done) }()
 	c := &http.Client{Timeout: 3 * time.Second}
+	if s.xor {
+		c.Transport = &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			cc, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return xorConn{cc}, nil
+		}}
+	}
 	if r, err := c.Get(s.base + "/quit"); err == nil {
 		io.Copy(io.Discard, r.Body)
 		r.Body.Close()
@@ -215,8 +227,15 @@ func main() {
 	testLimits(b, client)
 	b.stop()
 
+	lx := startServer(root, scratch, *basePort+3, "stream=65536", "layer_xor=1")
+	lx.xor = true
+	testLayered(lx)
+	lx.stop()
+
 	cs := startServer(root, scratch, *basePort+2, "stream=65536")
 	testShutdown(cs)
+
+	testTigrClient()
 
 	fmt.Printf("\n%d checks, %d failures\n", checks, failures)
 	if failures > 0 {
@@ -631,7 +650,8 @@ func testLimits(s *server, c *http.Client) {
 	// max requests per connection: the last allowed response says close
 	resp = rawExchange(addr, "GET /hello/1 HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/2 HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/3 HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/4 HTTP/1.1\r\nHost: x\r\n\r\n", 2*time.Second)
 	check("limits/max requests per connection", strings.Count(resp, "HTTP/1.1 200") == 3 && strings.Contains(resp, "Connection: close") && !strings.Contains(resp, "hello 4"), "%q", resp)
-	// connection limit: the fifth connection gets 503 (limit 4)
+	// connection limit: the fifth connection gets 503 (limit 4); let lingering connections go first
+	time.Sleep(1600 * time.Millisecond)
 	var held []net.Conn
 	for i := 0; i < 4; i++ {
 		x, err := net.Dial("tcp", addr)
@@ -686,4 +706,121 @@ func testShutdown(s *server) {
 		s.cmd.Process.Kill()
 		check("shutdown/process exits", false, "still running")
 	}
+}
+
+// xorConn stands for the replaceable transport (TLS): every byte on the wire is xor 0x5a.
+type xorConn struct{ net.Conn }
+
+func (x xorConn) Read(b []byte) (int, error) {
+	n, err := x.Conn.Read(b)
+	for i := 0; i < n; i++ {
+		b[i] ^= 0x5a
+	}
+	return n, err
+}
+
+func (x xorConn) Write(b []byte) (int, error) {
+	c := make([]byte, len(b))
+	for i := range b {
+		c[i] = b[i] ^ 0x5a
+	}
+	return x.Conn.Write(c)
+}
+
+func testLayered(s *server) {
+	if !want("layered") {
+		return
+	}
+	tr := &http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return xorConn{c}, nil
+	}}
+	c := &http.Client{Transport: tr, Timeout: 60 * time.Second}
+	r, err := c.Get(s.base + "/hello/layer")
+	if err != nil {
+		check("layered/hello", false, "%v", err)
+		return
+	}
+	b := readAll(r)
+	check("layered/hello through the replaced transport", r.StatusCode == 200 && string(b) == "hello layer\n", "status %d %q", r.StatusCode, b)
+	body := patBytes(0, 50000)
+	r, err = do(c, "POST", s.base+"/echo", nil, bytes.NewReader(body))
+	if err == nil {
+		got := readAll(r)
+		check("layered/echo 50 KB", bytes.Equal(got, body), "len %d", len(got))
+	} else {
+		check("layered/echo 50 KB", false, "%v", err)
+	}
+	r, err = c.Get(s.base + "/big/5000000")
+	if err == nil {
+		h := adler32.New()
+		n, _ := io.Copy(h, r.Body)
+		r.Body.Close()
+		check("layered/download 5 MB", n == 5000000 && h.Sum32() == patAdler(5000000), "got %d", n)
+	} else {
+		check("layered/download 5 MB", false, "%v", err)
+	}
+	r, err = do(c, "PUT", s.base+"/upload/layered", nil, &lenReader{&patReader{0, 3000000}, 3000000})
+	if err == nil {
+		out := string(readAll(r))
+		check("layered/upload 3 MB streamed", strings.Contains(out, `"bytes":3000000`) && strings.Contains(out, fmt.Sprintf(`"adler":%d`, patAdler(3000000))), "%s", out)
+	} else {
+		check("layered/upload 3 MB streamed", false, "%v", err)
+	}
+	// plain bytes are not valid HTTP any more: the server must refuse them
+	resp := rawExchange(fmt.Sprintf("127.0.0.1:%d", s.port), "GET /hello/x HTTP/1.1\r\nHost: x\r\n\r\n", 2*time.Second)
+	check("layered/plain client refused", !strings.HasPrefix(resp, "HTTP/1.1 200"), "%.60q", resp)
+}
+// testTigrClient runs the Tigr client (tests/net_cli.tg) against a Go net/http server.
+func testTigrClient() {
+	if *cliExe == "" || !want("client") {
+		return
+	}
+	n := *bigSize / 5
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hello/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "hello %s\n", strings.TrimPrefix(r.URL.Path, "/hello/"))
+	})
+	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		w.Write(b)
+	})
+	mux.HandleFunc("/big/", func(w http.ResponseWriter, r *http.Request) {
+		sz, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/big/"), 10, 64)
+		w.Header().Set("Content-Length", strconv.FormatInt(sz, 10))
+		io.Copy(w, &patReader{0, sz})
+	})
+	mux.HandleFunc("/upload", func(w http.ResponseWriter, r *http.Request) {
+		h := adler32.New()
+		got, _ := io.Copy(h, r.Body)
+		fmt.Fprintf(w, "bytes=%d adler=%d", got, h.Sum32())
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		check("client/listen", false, "%v", err)
+		return
+	}
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+	cmd := exec.Command(*cliExe, fmt.Sprintf("url=http://%s", ln.Addr().String()), fmt.Sprintf("big=%d", n), fmt.Sprintf("adler=%d", patAdler(n)))
+	out, err := cmd.CombinedOutput()
+	sawDone := false
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "ok "):
+			check("tigr "+strings.TrimPrefix(line, "ok "), true, "")
+		case strings.HasPrefix(line, "FAIL "):
+			check("tigr "+strings.TrimPrefix(line, "FAIL "), false, "%s", line)
+		case line == "done":
+			sawDone = true
+		case strings.HasPrefix(line, "      "):
+			fmt.Println(line)
+		}
+	}
+	check("tigr client finished", sawDone && err == nil, "err %v output %.300s", err, out)
 }
