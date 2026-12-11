@@ -1,0 +1,91 @@
+"""Golden test of tigr_http.params against Go mime.ParseMediaType (tests/golden/params)."""
+
+import fs
+import sys
+from tigr_http.params import parse_media_type, MediaParams
+
+HEXD: str = "0123456789abcdef"
+failures: int = 0
+checks: int = 0
+
+
+def hex_text(text: str) -> str:
+    out: list[str] = []
+    raw: list[int] = utf8_of(text)
+    for b in raw:
+        out.append(HEXD[b >> 4] + HEXD[b & 15])
+    return "".join(out)
+
+
+def utf8_of(text: str) -> list[int]:
+    out: list[int] = []
+    for ch in text:
+        c: int = ord(ch)
+        if c < 128:
+            out.append(c)
+        elif c < 2048:
+            out.append(192 | (c >> 6))
+            out.append(128 | (c & 63))
+        elif c < 65536:
+            out.append(224 | (c >> 12))
+            out.append(128 | ((c >> 6) & 63))
+            out.append(128 | (c & 63))
+        else:
+            out.append(240 | (c >> 18))
+            out.append(128 | ((c >> 12) & 63))
+            out.append(128 | ((c >> 6) & 63))
+            out.append(128 | (c & 63))
+    return out
+
+
+def sorted_strings(items: list[str]) -> list[str]:
+    out: list[str] = []
+    for it in items:
+        at: int = len(out)
+        j: int = 0
+        while j < len(out):
+            if it < out[j]:
+                at = j
+                break
+            j += 1
+        out.append(it)
+        k: int = len(out) - 1
+        while k > at:
+            tmp: str = out[k - 1]
+            out[k - 1] = out[k]
+            out[k] = tmp
+            k -= 1
+    return out
+
+
+def run() -> None:
+    global failures
+    global checks
+    cases: list[str] = fs.read_text("tests/golden/params/cases.txt").split("\n")
+    gold: list[str] = fs.read_text("tests/golden/params/go.txt").split("\n")
+    i: int = 0
+    for raw_line in cases:
+        if raw_line == "" and i >= len(gold) - 1:
+            break
+        line: str = raw_line.replace("\\r", "\r")
+        p: MediaParams = parse_media_type(line)
+        keys: list[str] = sorted_strings(p.names)
+        parts: list[str] = []
+        for k in keys:
+            parts.append(hex_text(k) + "=" + hex_text(p.param(k)))
+        status: str = "err"
+        if p.ok:
+            status = "ok"
+        got: str = status + "\t" + hex_text(p.media_type) + "\t" + ";".join(parts)
+        want: str = gold[i]
+        checks += 1
+        if got != want:
+            failures += 1
+            print("FAIL case " + str(i) + " " + line + "\n  got  " + got + "\n  want " + want)
+        i += 1
+    print("params golden: " + str(checks) + " checks, " + str(failures) + " failures")
+    if failures > 0:
+        sys.exit(1)
+
+
+run()

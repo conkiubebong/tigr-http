@@ -39,7 +39,7 @@ from tigr_http.serialize import (
     serialize_request_head,
     serialize_response_head,
 )
-from tigr_http._bytes import append_bytes, append_text, utf8
+from tigr_http._bytes import append_bytes, append_range, append_text, utf8
 
 EV_NEED_DATA: int = 0
 EV_HEAD: int = 1
@@ -112,10 +112,12 @@ class ServerConn:
     served: int
     body_complete: bool
     saw_bytes: bool
+    out_left: int
 
     def __init__(self, limits: Limits) -> None:
         self.decoder = ChunkDecoder(limits)
         self.limits = limits
+        self.out_left = 0
         self.buf = []
         self.pos = 0
         self.eof = False
@@ -361,16 +363,75 @@ class ServerConn:
         self.framing.kind = FRAME_CHUNKED
         return serialize_response_head(resp, -1, True, self.close_after)
 
+    def respond_length_head(self, resp: Response, length: int) -> list[int]:
+        """Start a response whose body is exactly ``length`` bytes, sent later with
+        ``respond_stream_data`` (a file, a generated stream). The head carries
+        ``Content-Length: length``. For HEAD requests and for statuses without a body
+        only the head is produced and the response is complete: ``response_done`` says
+        so and ``respond_stream_data`` is not needed. Follow with
+        ``respond_stream_end`` once ``out_left`` is 0."""
+        if self.phase != PH_RESPOND:
+            return []
+        bad: str = check_response(resp)
+        if bad != "":
+            return self.respond_error(500, "invalid response")
+        if resp.status < 200 and resp.status != 101:
+            return self.respond_interim(resp)
+        close: bool = self.close_after or not self.keep_alive or not self.body_complete
+        if self.eof and self.pending() == 0:
+            close = True
+        if self.head_request or not status_allows_body(resp.status):
+            self.close_after = close
+            hd: list[int] = serialize_response_head(resp, length, False, close)
+            if not status_allows_body(resp.status):
+                hd = serialize_response_head(resp, -1, False, close)
+            self._finish_response(resp.status)
+            return hd
+        self.close_after = close
+        self.phase = PH_STREAMING
+        self.framing.kind = FRAME_LENGTH
+        self.out_left = length
+        hd2: list[int] = serialize_response_head(resp, length, False, close)
+        if self.minor == 0 and not close and not resp.headers.has("connection"):
+            copy: Response = Response(resp.status, resp.reason)
+            copy.headers = resp.headers.copy()
+            copy.headers.add("Connection", "keep-alive")
+            hd2 = serialize_response_head(copy, length, False, False)
+        if length == 0:
+            self.phase = PH_RESPOND
+            self._finish_response(resp.status)
+        return hd2
+
+    def response_done(self) -> bool:
+        """True when no response is being produced: the last one is complete."""
+        return self.phase != PH_STREAMING
+
     def respond_stream_data(self, data: list[int]) -> list[int]:
         if self.phase != PH_STREAMING:
             return []
         if self.framing.kind == FRAME_CHUNKED:
             return encode_chunk(data)
         out: list[int] = []
+        if self.framing.kind == FRAME_LENGTH:
+            n: int = len(data)
+            if n > self.out_left:
+                n = self.out_left
+                self.close_after = True
+            append_range(out, data, 0, n)
+            self.out_left -= n
+            if self.out_left == 0:
+                self.phase = PH_RESPOND
+                self._finish_response(200)
+            return out
         append_bytes(out, data)
         return out
 
     def respond_stream_end(self, trailers: Headers) -> list[int]:
+        if self.phase == PH_STREAMING and self.framing.kind == FRAME_LENGTH:
+            # the body ended short of its declared length: the peer cannot tell, so the connection must go
+            self.close_after = True
+            self.phase = PH_CLOSED
+            return []
         if self.phase != PH_STREAMING:
             return []
         out: list[int] = []

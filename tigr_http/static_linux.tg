@@ -1,0 +1,142 @@
+"""Static files for ``HttpServer`` on Linux, over tigr-fs (``tigrfs_linux``).
+
+    serve_file(srv, conn_id, req, "/var/www/index.html")       # one file
+    serve_static(srv, conn_id, req, "/var/www", url_path)       # a document root
+
+Both answer with ``plan_content``: ``Last-Modified`` and a strong ``ETag`` from the size
+and modification time, ``If-None-Match`` / ``If-Modified-Since`` (304), ``If-Match``,
+``If-Unmodified-Since``, ``Range`` and ``If-Range`` (206, several ranges as
+``multipart/byteranges``, 416), ``HEAD``, and the type from the extension (tigr-mime).
+A sibling ``name.gz`` is sent instead when the client accepts gzip (``Content-Encoding``,
+``Vary``). Directories answer ``index.html`` or 404 (no listing). A path is cleaned with
+``clean_url_path`` so it cannot leave the root.
+
+Call ``pump_files(srv)`` in the server loop (after ``poll``): it reads the next piece of
+every file being sent whose connection can take more. Pieces are 64 KiB; a file of any size
+is never held in memory.
+
+The adapter for the other system is ``tigr_http.static_windows``: the two files differ in one import.
+"""
+
+import tigrfs_linux as fs
+from tigr_http.mimetypes import guess_type_or_octet_stream
+from tigrfs.types import FileInfo
+from tigr_http.netserver import HttpServer, ServeJob, plan_has_body
+from tigr_http.serve import ContentInfo, ServePlan, BodyCursor, plan_content, make_boundary, etag_for, clean_url_path, SEG_LITERAL
+from tigr_http.message import Request, Response, text_response
+from tigr_http.headers import Headers
+
+
+def _accepts_gzip(req: Request) -> bool:
+    return accepts_encoding(req, "gzip")
+
+
+def accepts_encoding(req: Request, coding: str) -> bool:
+    """True when ``Accept-Encoding`` allows ``coding`` (quality above 0)."""
+    value: str = req.headers.joined("Accept-Encoding")
+    if value == "":
+        return False
+    items: list[str] = value.split(",")
+    star: bool = False
+    for it in items:
+        parts: list[str] = it.split(";")
+        name: str = parts[0].strip().lower()
+        zero: bool = False
+        if len(parts) > 1:
+            qp: str = parts[1].strip().lower()
+            if qp.startswith("q="):
+                qv: str = qp[2:]
+                zero = qv == "0" or qv == "0.0" or qv == "0.00" or qv == "0.000"
+        if name == coding and not zero:
+            return True
+        if name == "*" and not zero:
+            star = True
+    return star
+
+
+def _not_found(srv: HttpServer, conn_id: int) -> bool:
+    return srv.respond(conn_id, text_response(404, "404 page not found\n"))
+
+
+def serve_file(srv: HttpServer, conn_id: int, req: Request, path: str, content_type: str = "") -> bool:
+    """Answer ``req`` with the file at ``path`` (see the module note); ``content_type``
+    overrides the type guessed from the extension. False when the connection is gone."""
+    if req.method != "GET" and req.method != "HEAD":
+        r: Response = text_response(405, "405 method not allowed\n")
+        r.headers.add("Allow", "GET, HEAD")
+        return srv.respond(conn_id, r)
+    if not fs.exists(path) or fs.is_dir(path):
+        return _not_found(srv, conn_id)
+    real: str = path
+    encoded: bool = False
+    if _accepts_gzip(req) and fs.is_file(path + ".gz"):
+        real = path + ".gz"
+        encoded = True
+    st: FileInfo = fs.stat(real)
+    ctype: str = content_type
+    if ctype == "":
+        ctype = guess_type_or_octet_stream(path)
+    info: ContentInfo = ContentInfo(st.size, st.mtime_sec, etag_for(st.size, st.mtime_sec), ctype)
+    info.encoded = False
+    plan: ServePlan = plan_content(req, info, make_boundary(st.size + st.mtime_sec + conn_id))
+    if encoded:
+        plan.headers.set("Content-Encoding", "gzip")
+        plan.headers.add("Vary", "Accept-Encoding")
+    elif _gz_variant_possible(path):
+        plan.headers.add("Vary", "Accept-Encoding")
+    ok: bool = srv.begin_plan(conn_id, plan)
+    if ok and plan_has_body(plan):
+        job: ServeJob = ServeJob(conn_id, plan, [], real)
+        srv.jobs.append(job)
+    return ok
+
+
+def _gz_variant_possible(path: str) -> bool:
+    return fs.is_file(path + ".gz")
+
+
+def serve_static(srv: HttpServer, conn_id: int, req: Request, root: str, url_path: str, content_type: str = "") -> bool:
+    """Answer ``req`` from the document root ``root`` for the request path ``url_path``
+    (for a route ``/static/{*path}`` pass ``req.param("path")``)."""
+    rel: str = clean_url_path(url_path)
+    if rel == "?":
+        return srv.respond(conn_id, text_response(400, "400 invalid path\n"))
+    full: str = root
+    if rel != "":
+        full = root + "/" + rel
+    if fs.is_dir(full):
+        full = full + "/index.html"
+    return serve_file(srv, conn_id, req, full, content_type)
+
+
+def pump_files(srv: HttpServer) -> int:
+    """Send the next piece of every file being served whose connection has room. Returns
+    the number of pieces sent."""
+    sent: int = 0
+    j: int = 0
+    while j < len(srv.jobs):
+        if srv.jobs[j].memory or srv.jobs[j].finished:
+            j += 1
+            continue
+        cid: int = srv.jobs[j].conn_id
+        if not srv.can_send(cid):
+            j += 1
+            continue
+        k: int = srv.jobs[j].cursor.advance(srv.jobs[j].plan, 65536)
+        if k == 0:
+            srv.jobs[j].finished = True
+            srv.finish(cid)
+        elif k == SEG_LITERAL:
+            piece: list[int] = srv.jobs[j].cursor.data[0:len(srv.jobs[j].cursor.data)]
+            srv.send(cid, piece)
+            sent += 1
+        else:
+            data: list[int] = fs.read_range(srv.jobs[j].path, srv.jobs[j].cursor.offset, srv.jobs[j].cursor.count)
+            if len(data) != srv.jobs[j].cursor.count:
+                srv.close(cid)
+                srv.jobs[j].finished = True
+            else:
+                srv.send(cid, data)
+                sent += 1
+        j += 1
+    return sent

@@ -18,6 +18,7 @@ class Limits:
     max_body_bytes: int
     max_trailer_bytes: int
     max_chunk_ext_bytes: int
+    max_stream_bytes: int
 
     def __init__(
         self,
@@ -27,6 +28,7 @@ class Limits:
         max_line_bytes: int = 16384,
         max_trailer_bytes: int = 8192,
         max_chunk_ext_bytes: int = 1024,
+        max_stream_bytes: int = 0,
     ) -> None:
         self.max_head_bytes = max_head_bytes
         self.max_line_bytes = max_line_bytes
@@ -34,11 +36,20 @@ class Limits:
         self.max_body_bytes = max_body_bytes
         self.max_trailer_bytes = max_trailer_bytes
         self.max_chunk_ext_bytes = max_chunk_ext_bytes
+        self.max_stream_bytes = max_stream_bytes
+
+    def request_body_cap(self) -> int:
+        """The body size a ``ServerConn`` enforces while it decodes a request:
+        ``max_stream_bytes`` when set (a streaming server hands the body on in
+        pieces and never holds it), else ``max_body_bytes``."""
+        if self.max_stream_bytes > 0:
+            return self.max_stream_bytes
+        return self.max_body_bytes
 
     def copy(self) -> Limits:
         """An independent copy (a constructor that stores limits copies them, so
         one ``Limits`` can configure any number of connections)."""
-        c: Limits = Limits(self.max_head_bytes, self.max_headers, self.max_body_bytes, self.max_line_bytes, self.max_trailer_bytes, self.max_chunk_ext_bytes)
+        c: Limits = Limits(self.max_head_bytes, self.max_headers, self.max_body_bytes, self.max_line_bytes, self.max_trailer_bytes, self.max_chunk_ext_bytes, self.max_stream_bytes)
         return c
 
 

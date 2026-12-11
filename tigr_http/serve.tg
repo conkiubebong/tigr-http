@@ -19,7 +19,7 @@ longer than the content are ignored.
 from tigr_http.headers import Headers
 from tigr_http.message import Request, Response
 from tigr_http.httpdate import format_http_date, parse_http_date
-from tigr_http._bytes import ascii_lower, trim_ows, utf8, append_bytes
+from tigr_http._bytes import ascii_lower, trim_ows, utf8, append_bytes, decode_all
 
 COND_NONE: int = 0
 COND_TRUE: int = 1
@@ -431,11 +431,11 @@ def make_boundary(seed: int) -> str:
     clock reading). Boundaries need only be unlikely to occur in the content, not
     secret; pass different seeds for different responses."""
     out: list[str] = []
-    x: int = seed * 6364136223846793005 + 1442695040888963407
+    x: int = seed % 2147483648
     i: int = 0
     while i < 60:
-        x = x * 6364136223846793005 + 1442695040888963407
-        out.append(HEX[(x >> 33) & 15])
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.append(HEX[(x >> 16) & 15])
         i += 1
     return "".join(out)
 
@@ -584,3 +584,64 @@ def etag_for(size: int, modtime: int) -> str:
     """A strong validator from the size and modification time: ``"<mtime hex>-<size hex>"``
     (the scheme of nginx). Change the file and either number changes."""
     return "\"" + _hex(modtime) + "-" + _hex(size) + "\""
+
+
+def _hexval(ch: str) -> int:
+    c: int = ord(ch)
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+
+def percent_decode_path(text: str) -> list[int]:
+    """The bytes of a URL path with ``%XX`` escapes resolved (an empty list and
+    ``ok`` false in the caller's check when an escape is malformed: see ``clean_url_path``)."""
+    out: list[int] = []
+    raw: list[int] = utf8(text)
+    i: int = 0
+    n: int = len(raw)
+    while i < n:
+        b: int = raw[i]
+        if b == 37:
+            if i + 2 > n - 1:
+                return [-1]
+            h: int = _hexval(chr(raw[i + 1]))
+            l: int = _hexval(chr(raw[i + 2]))
+            if h < 0 or l < 0:
+                return [-1]
+            out.append(h * 16 + l)
+            i += 3
+        else:
+            out.append(b)
+            i += 1
+    return out
+
+
+def clean_url_path(url_path: str) -> str:
+    """A request path made safe to join under a document root (Go ``http.Dir`` rules):
+    ``%XX`` decoded, ``.`` and ``..`` resolved lexically so the result never leaves the
+    root, no empty elements. Returns the relative path with ``/`` separators
+    (``""`` for the root), or ``"?"`` when the path is not acceptable: malformed escape,
+    NUL, a backslash (it separates directories on Windows) or a drive-letter colon."""
+    raw: list[int] = percent_decode_path(url_path)
+    if len(raw) == 1 and raw[0] == -1:
+        return "?"
+    for b in raw:
+        if b == 0 or b == 92 or b == 58:
+            return "?"
+    text: str = decode_all(raw)
+    parts: list[str] = text.split("/")
+    stack: list[str] = []
+    for part in parts:
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            if len(stack) > 0:
+                stack.pop()
+            continue
+        stack.append(part)
+    return "/".join(stack)

@@ -1,0 +1,59 @@
+text/plain
+TEXT/HTML; Charset=UTF-8
+text/plain; charset="utf-8"
+multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW
+multipart/form-data; boundary="a b:c"
+form-data; name="a"
+form-data; name="a"; filename="x.txt"
+form-data; name=a
+form-data;name=a;filename=b
+attachment; filename="a \"q\" b.txt"
+attachment; filename="C:\dev\foo.txt"
+attachment; filename="a\\b"
+form-data; name="café"
+attachment; filename*=utf-8''caf%C3%A9.txt
+attachment; filename*=UTF-8''%e2%82%ac.txt
+attachment; filename*=iso-8859-1''caf%E9.txt
+attachment; filename*=''x.txt
+attachment; filename*=utf-8''bad%zz
+attachment; filename*0="abc"; filename*1="def"
+attachment; filename*0*=utf-8''ab%20c; filename*1*=%20d
+attachment; filename*0=a; filename*2=c
+attachment; filename*1=b
+attachment; filename=plain; filename*=utf-8''enc.txt
+a; b=1; b=1
+a; b=1; b=2
+a/b; c="unterminated
+a/b; c=
+a/b; =c
+a/b;
+a/b; ;
+a/b; c=d;
+a/b ;  c = d
+a/b; c=d e
+a/b; c d
+/b
+a/
+a b
+
+  
+a/b/c
+a/b c
+attachment
+Attachment; Filename="X"
+a/b; c="x\"y"
+a/b; c="x\ry"
+a/b; c=(d)
+a/b; c=d,e
+x/y; a=1; B=2; c="3"
+x/y;a=1;;b=2
+x/y; a=1; b
+x/y; a=1 b=2
+text/html; charset=
+multipart/mixed; boundary=""
+multipart/form-data; boundary=a=b
+a/b; c="d;e"; f=g
+a/b; name*=utf-8''x; name=y
+a/b; q*=us-ascii''%41%42
+a/b; q*0=%41; q*1=B
+a/b; q*0*=utf-8''%41; q*1*=%42

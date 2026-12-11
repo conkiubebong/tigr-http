@@ -19,7 +19,7 @@ can be streamed between ``form_file_head`` and ``finish``.
 
 from tigr_http.headers import Headers
 from tigr_http._bytes import decode, utf8, append_bytes, trim_ows, is_token, ascii_lower
-from mime import parse_media_type, MediaType
+from tigr_http.params import parse_media_type, MediaParams
 
 MP_NEED_DATA: int = 0
 MP_PART: int = 1
@@ -71,21 +71,21 @@ class MultipartPart:
         self.headers = Headers()
         self.index = index
 
-    def disposition(self) -> MediaType:
+    def disposition(self) -> MediaParams:
         """The parsed ``Content-Disposition`` (Go ``mime.ParseMediaType``)."""
         return parse_media_type(self.headers.get("Content-Disposition"))
 
     def form_name(self) -> str:
         """The ``name`` of a ``form-data`` part, else an empty string (Go ``FormName``)."""
-        mt: MediaType = self.disposition()
-        if mt.type != "form-data" or mt.subtype != "":
+        mt: MediaParams = self.disposition()
+        if mt.media_type != "form-data":
             return ""
         return mt.param("name")
 
     def file_name(self) -> str:
         """The ``filename`` parameter as sent, an empty string when there is none.
         RFC 7578 4.2 says the directory part must not be used: ``base_name`` strips it."""
-        mt: MediaType = self.disposition()
+        mt: MediaParams = self.disposition()
         if not mt.ok:
             return ""
         return mt.param("filename")
@@ -127,8 +127,8 @@ class MultipartEvent:
 def boundary_of(content_type: str) -> str:
     """The boundary of a ``multipart/*`` ``Content-Type`` value, or an empty string
     when the type is not multipart or has no usable boundary."""
-    mt: MediaType = parse_media_type(content_type)
-    if not mt.ok or mt.type != "multipart":
+    mt: MediaParams = parse_media_type(content_type)
+    if not mt.ok or not mt.media_type.startswith("multipart/"):
         return ""
     return mt.param("boundary")
 

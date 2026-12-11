@@ -431,7 +431,7 @@ def request_framing(headers: Headers, minor: int, limits: Limits) -> Framing:
     f.expect_continue = minor == 1 and headers.has("expect") and ascii_lower(trim_ows(headers.get("expect"))) == "100-continue"
     f.upgrade = headers.has_token("connection", "upgrade") and headers.has("upgrade")
     codings: list[str] = transfer_codings(headers)
-    cl: int = parse_content_length(headers, limits.max_body_bytes)
+    cl: int = parse_content_length(headers, limits.request_body_cap())
     if len(codings) > 0 or headers.has("transfer-encoding"):
         if cl != -1:
             f.ok = False
@@ -569,7 +569,7 @@ class ChunkDecoder:
         self.line = []
         self.trailer_bytes = 0
         self.trailers = Headers()
-        self.max_body = limits.max_body_bytes
+        self.max_body = limits.request_body_cap()
         self.max_ext = limits.max_chunk_ext_bytes
         self.max_trailer = limits.max_trailer_bytes
 

@@ -1,0 +1,469 @@
+"""Test and example server for tigr-http over tigr-net: routes, streaming uploads and
+downloads, multipart, static files, limits. The interop tests (tests/interop) drive it
+with Go and curl.
+
+    net_srv.exe port=<n> root=<static root> scratch=<dir> [flags...]
+    flags: stream=<bytes>  head_timeout=<ms>  idle_timeout=<ms>  body_timeout=<ms>
+           max_conn=<n>  max_body=<bytes>  max_head=<bytes>  max_reqs=<n>
+
+``GET /quit`` shuts the server down gracefully and the program exits when the last
+connection is gone. For Linux the driver replaces the two adapter names (windows by linux).
+"""
+
+import sys
+import tigrfs_windows as fs
+from tigr_net import now_ms
+from tigr_http.netserver import (
+    HttpServer,
+    ServerConfig,
+    ServerEvent,
+    http_listen,
+    SE_NONE,
+    SE_REQUEST,
+    SE_HEAD,
+    SE_DATA,
+    SE_END,
+    SE_CLOSED,
+)
+from tigr_http.static_windows import serve_static, pump_files
+from tigr_http.router import Router, RouteMatch
+from tigr_http.message import Request, Response, text_response, bytes_response
+from tigr_http.headers import Headers
+from tigr_http._bytes import utf8, decode_all
+from tigr_http.multipart import MultipartParser, MultipartLimits, MultipartEvent, MultipartPart, MultipartWriter, boundary_of, MP_NEED_DATA, MP_PART, MP_DATA, MP_PART_END, MP_DONE, MP_ERROR
+
+R_HELLO: int = 1
+R_ECHO: int = 2
+R_UPLOAD: int = 3
+R_BIG: int = 4
+R_CHUNKED: int = 5
+R_STATIC: int = 6
+R_FORM: int = 7
+R_QUIT: int = 8
+R_HEADERS: int = 9
+R_MPOUT: int = 10
+R_NOBODY: int = 11
+
+CHUNK: int = 65536
+
+
+class Up:
+    """State of one streamed request (an upload or a multipart form)."""
+
+    conn_id: int
+    route: int
+    name: str
+    count: int
+    a: int
+    b: int
+    to_file: str
+    parser: MultipartParser
+    use_parser: bool
+    report: list[str]
+    part_name: str
+    part_file: str
+    part_count: int
+    part_a: int
+    part_b: int
+    bad: str
+
+    def __init__(self, conn_id: int, route: int, boundary: str) -> None:
+        self.conn_id = conn_id
+        self.route = route
+        self.name = ""
+        self.count = 0
+        self.a = 1
+        self.b = 0
+        self.to_file = ""
+        self.use_parser = boundary != ""
+        lim: MultipartLimits = MultipartLimits()
+        self.parser = MultipartParser(boundary, lim)
+        self.report = []
+        self.part_name = ""
+        self.part_file = ""
+        self.part_count = 0
+        self.part_a = 1
+        self.part_b = 0
+        self.bad = ""
+
+
+class Gen:
+    """A generated response body being sent (``/big`` and ``/chunked``)."""
+
+    conn_id: int
+    total: int
+    sent: int
+    chunked: bool
+
+    def __init__(self, conn_id: int, total: int, chunked: bool) -> None:
+        self.conn_id = conn_id
+        self.total = total
+        self.sent = 0
+        self.chunked = chunked
+
+
+def adler_update(a: int, b: int, data: list[int], start: int, end: int) -> list[int]:
+    """Adler-32 state ``[a, b]`` after ``data[start:end]``."""
+    i: int = start
+    while i < end:
+        stop: int = i + 3800
+        if stop > end:
+            stop = end
+        while i < stop:
+            a += data[i]
+            b += a
+            i += 1
+        a = a % 65521
+        b = b % 65521
+    out: list[int] = [a, b]
+    return out
+
+
+def find_up(ups: list[Up], conn_id: int) -> int:
+    i: int = 0
+    while i < len(ups):
+        if ups[i].conn_id == conn_id:
+            return i
+        i += 1
+    return -1
+
+
+def drop_up(ups: list[Up], conn_id: int) -> None:
+    i: int = find_up(ups, conn_id)
+    if i < 0:
+        return
+    last: Up = ups.pop()
+    if i < len(ups):
+        ups[i] = last
+    else:
+        graveyard: list[Up] = []
+        graveyard.append(last)
+
+
+def drop_gen(gens: list[Gen], i: int) -> None:
+    last: Gen = gens.pop()
+    if i < len(gens):
+        gens[i] = last
+    else:
+        graveyard: list[Gen] = []
+        graveyard.append(last)
+
+
+def find_gen(gens: list[Gen], conn_id: int) -> int:
+    i: int = 0
+    while i < len(gens):
+        if gens[i].conn_id == conn_id:
+            return i
+        i += 1
+    return -1
+
+
+def pattern_piece(offset: int, n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append((offset + i) % 251)
+        i += 1
+    return out
+
+
+def parse_int(text: str, dflt: int) -> int:
+    if text == "":
+        return dflt
+    n: int = 0
+    for ch in text:
+        if ch < "0" or ch > "9":
+            return dflt
+        n = n * 10 + ord(ch) - 48
+    return n
+
+
+def flag_value(args: list[str], name: str, dflt: int) -> int:
+    for a in args:
+        if a.startswith(name + "="):
+            return parse_int(a[len(name) + 1:], dflt)
+    return dflt
+
+
+def flag_text(args: list[str], name: str) -> str:
+    for a in args:
+        if a.startswith(name + "="):
+            return a[len(name) + 1:]
+    return ""
+
+
+def json_text(s: str) -> str:
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+
+def query_value(req: Request, key: str) -> str:
+    q: str = req.query()
+    items: list[str] = q.split("&")
+    for item in items:
+        if item.startswith(key + "="):
+            return item[len(key) + 1:]
+    return ""
+
+
+def finish_part(up: Up) -> None:
+    line: str = "{\"name\":" + json_text(up.part_name) + ",\"filename\":" + json_text(up.part_file) + ",\"size\":" + str(up.part_count) + ",\"adler\":" + str((up.part_b * 65536 + up.part_a) % 4294967296) + "}"
+    up.report.append(line)
+
+
+def handle_form_event(up: Up, ev: MultipartEvent) -> None:
+    if ev.kind == MP_PART:
+        up.part_name = ev.part.form_name()
+        up.part_file = ev.part.file_name()
+        up.part_count = 0
+        up.part_a = 1
+        up.part_b = 0
+    elif ev.kind == MP_DATA:
+        up.part_count += len(ev.data)
+        st: list[int] = adler_update(up.part_a, up.part_b, ev.data, 0, len(ev.data))
+        up.part_a = st[0]
+        up.part_b = st[1]
+    elif ev.kind == MP_PART_END:
+        finish_part(up)
+    elif ev.kind == MP_ERROR:
+        up.bad = ev.error
+
+
+def drain_parser(up: Up) -> None:
+    while True:
+        ev: MultipartEvent = up.parser.next()
+        if ev.kind == MP_NEED_DATA or ev.kind == MP_DONE:
+            return
+        handle_form_event(up, ev)
+        if ev.kind == MP_ERROR:
+            return
+
+
+def up_json(up: Up) -> str:
+    if up.use_parser:
+        if up.bad != "":
+            return "{\"error\":" + json_text(up.bad) + "}"
+        return "{\"parts\":[" + ",".join(up.report) + "]}"
+    return "{\"name\":" + json_text(up.name) + ",\"bytes\":" + str(up.count) + ",\"adler\":" + str((up.b * 65536 + up.a) % 4294967296) + "}"
+
+
+def run_server(args: list[str]) -> int:
+    port: int = flag_value(args, "port", 0)
+    root: str = flag_text(args, "root")
+    scratch: str = flag_text(args, "scratch")
+    cfg: ServerConfig = ServerConfig()
+    cfg.stream_over = flag_value(args, "stream", 65536)
+    cfg.head_timeout_ms = flag_value(args, "head_timeout", 10000)
+    cfg.idle_timeout_ms = flag_value(args, "idle_timeout", 60000)
+    cfg.body_timeout_ms = flag_value(args, "body_timeout", 30000)
+    cfg.max_connections = flag_value(args, "max_conn", 1024)
+    cfg.max_body_bytes = flag_value(args, "max_body", 1048576)
+    cfg.max_stream_bytes = flag_value(args, "max_stream", 2147483647)
+    cfg.max_head_bytes = flag_value(args, "max_head", 65536)
+    cfg.max_requests_per_conn = flag_value(args, "max_reqs", 10000)
+    srv: HttpServer = http_listen("127.0.0.1:" + str(port), cfg)
+    if not srv.ok():
+        print("listen failed")
+        return 2
+    print("listening " + str(srv.port()))
+    router: Router = Router()
+    router.add("GET", "/hello/{name}", R_HELLO)
+    router.add("POST", "/echo", R_ECHO)
+    router.add("PUT", "/upload/{name}", R_UPLOAD)
+    router.add("POST", "/upload/{name}", R_UPLOAD)
+    router.add("GET", "/big/{n}", R_BIG)
+    router.add("GET", "/chunked/{n}", R_CHUNKED)
+    router.add("GET", "/static/{*path}", R_STATIC)
+    router.add("POST", "/form", R_FORM)
+    router.add("GET", "/quit", R_QUIT)
+    router.add("GET", "/headers", R_HEADERS)
+    router.add("GET", "/mpout", R_MPOUT)
+    router.add("GET", "/nobody", R_NOBODY)
+    ups: list[Up] = []
+    gens: list[Gen] = []
+    while True:
+        ev: ServerEvent = srv.poll(50)
+        pump_files(srv)
+        pump_gens(srv, gens)
+        if srv.is_done():
+            break
+        if ev.kind == SE_NONE:
+            continue
+        if ev.kind == SE_CLOSED:
+            drop_up(ups, ev.conn_id)
+            continue
+        if ev.kind == SE_REQUEST:
+            on_request(srv, router, ev, root, scratch, gens, ups)
+        elif ev.kind == SE_HEAD:
+            on_head(srv, router, ev, scratch, ups)
+        elif ev.kind == SE_DATA:
+            on_data(srv, ev, ups)
+        elif ev.kind == SE_END:
+            on_end(srv, ev, ups)
+    print("bye")
+    return 0
+
+
+def pump_gens(srv: HttpServer, gens: list[Gen]) -> None:
+    i: int = len(gens) - 1
+    while i >= 0:
+        cid: int = gens[i].conn_id
+        done: bool = False
+        if srv.connections() == 0 or srv.pending(cid) < 0:
+            done = True
+        elif srv.can_send(cid):
+            left: int = gens[i].total - gens[i].sent
+            n: int = left
+            if n > CHUNK:
+                n = CHUNK
+            if n > 0:
+                piece: list[int] = pattern_piece(gens[i].sent, n)
+                gens[i].sent += n
+                if srv.send(cid, piece) < 0:
+                    done = True
+            if gens[i].sent >= gens[i].total:
+                srv.finish(cid)
+                done = True
+        if done:
+            drop_gen(gens, i)
+        i -= 1
+
+
+def on_request(srv: HttpServer, router: Router, ev: ServerEvent, root: str, scratch: str, gens: list[Gen], ups: list[Up]) -> None:
+    req: Request = ev.request.copy()
+    cid: int = ev.conn_id
+    m: RouteMatch = router.resolve(req.method, req.path())
+    if m.status == 405:
+        r405: Response = text_response(405, "405 method not allowed\n")
+        r405.headers.add("Allow", m.allow)
+        srv.respond(cid, r405)
+        return
+    if m.status != 200:
+        srv.respond(cid, text_response(404, "404 page not found\n"))
+        return
+    rid: int = m.handler_id
+    if rid == R_HELLO:
+        srv.respond(cid, text_response(200, "hello " + m.params["name"] + "\n"))
+    elif rid == R_ECHO:
+        r: Response = Response(200)
+        r.headers.add("Content-Type", req.headers.get("Content-Type"))
+        r.body = req.body[0:len(req.body)]
+        srv.respond(cid, r)
+    elif rid == R_UPLOAD:
+        up: Up = Up(cid, R_UPLOAD, "")
+        up.name = m.params["name"]
+        st: list[int] = adler_update(1, 0, req.body, 0, len(req.body))
+        up.a = st[0]
+        up.b = st[1]
+        up.count = len(req.body)
+        srv.respond(cid, bytes_response(200, "application/json", utf8(up_json(up))))
+    elif rid == R_BIG or rid == R_CHUNKED:
+        total: int = parse_int(m.params["n"], 0)
+        resp: Response = Response(200)
+        resp.headers.add("Content-Type", "application/octet-stream")
+        length: int = total
+        if rid == R_CHUNKED:
+            length = -1
+        if srv.respond_stream(cid, resp, length):
+            if req.method != "HEAD" and total > 0:
+                g: Gen = Gen(cid, total, rid == R_CHUNKED)
+                gens.append(g)
+            elif rid == R_CHUNKED:
+                srv.finish(cid)
+    elif rid == R_STATIC:
+        serve_static(srv, cid, req, root, m.params["path"])
+    elif rid == R_QUIT:
+        srv.respond(cid, text_response(200, "bye\n"))
+        srv.shutdown(3000)
+    elif rid == R_HEADERS:
+        lines: str = ""
+        i: int = 0
+        while i < len(req.headers.names):
+            lines = lines + req.headers.names[i] + ": " + req.headers.values[i] + "\n"
+            i += 1
+        srv.respond(cid, text_response(200, lines))
+    elif rid == R_NOBODY:
+        r2: Response = Response(204)
+        srv.respond(cid, r2)
+    elif rid == R_MPOUT:
+        w: MultipartWriter = MultipartWriter("tigr-boundary-1234567890")
+        body: list[int] = w.form_field("greeting", utf8("hello"))
+        fh: list[int] = w.form_file_head("file", "a \"quoted\".txt", "text/plain")
+        for b in fh:
+            body.append(b)
+        file_bytes: list[int] = utf8("file contents\r\nline 2")
+        for b2 in file_bytes:
+            body.append(b2)
+        tail: list[int] = w.finish()
+        for b3 in tail:
+            body.append(b3)
+        r3: Response = Response(200)
+        r3.headers.add("Content-Type", w.content_type())
+        r3.body = body
+        srv.respond(cid, r3)
+    elif rid == R_FORM:
+        bd: str = boundary_of(req.headers.get("Content-Type"))
+        up2: Up = Up(cid, R_FORM, bd)
+        up2.parser.feed(req.body)
+        up2.parser.feed_eof()
+        drain_parser(up2)
+        srv.respond(cid, bytes_response(200, "application/json", utf8(up_json(up2))))
+
+
+def on_head(srv: HttpServer, router: Router, ev: ServerEvent, scratch: str, ups: list[Up]) -> None:
+    req: Request = ev.request.copy()
+    cid: int = ev.conn_id
+    m: RouteMatch = router.resolve(req.method, req.path())
+    if m.status != 200 or (m.handler_id != R_UPLOAD and m.handler_id != R_FORM):
+        srv.reject(cid, 404, "not found")
+        return
+    if m.handler_id == R_UPLOAD:
+        up: Up = Up(cid, R_UPLOAD, "")
+        up.name = m.params["name"]
+        if query_value(req, "sink") == "file":
+            up.to_file = scratch + "/" + up.name
+            fs.write_file(up.to_file, [])
+        ups.append(up)
+    else:
+        bd: str = boundary_of(req.headers.get("Content-Type"))
+        if bd == "":
+            srv.reject(cid, 400, "no boundary")
+            return
+        up2: Up = Up(cid, R_FORM, bd)
+        ups.append(up2)
+    if ev.expect_continue:
+        if req.headers.get("X-Refuse") == "1":
+            srv.reject(cid, 413, "refused")
+        else:
+            srv.send_continue(cid)
+
+
+def on_data(srv: HttpServer, ev: ServerEvent, ups: list[Up]) -> None:
+    i: int = find_up(ups, ev.conn_id)
+    if i < 0:
+        return
+    if ups[i].use_parser:
+        ups[i].parser.feed(ev.data)
+        drain_parser(ups[i])
+        return
+    ups[i].count += len(ev.data)
+    st: list[int] = adler_update(ups[i].a, ups[i].b, ev.data, 0, len(ev.data))
+    ups[i].a = st[0]
+    ups[i].b = st[1]
+    if ups[i].to_file != "":
+        fs.append_file(ups[i].to_file, ev.data)
+
+
+def on_end(srv: HttpServer, ev: ServerEvent, ups: list[Up]) -> None:
+    i: int = find_up(ups, ev.conn_id)
+    if i < 0:
+        return
+    if ups[i].use_parser:
+        ups[i].parser.feed_eof()
+        drain_parser(ups[i])
+    body: str = up_json(ups[i])
+    srv.respond(ev.conn_id, bytes_response(200, "application/json", utf8(body)))
+    drop_up(ups, ev.conn_id)
+
+
+args: list[str] = sys.argv
+sys.exit(run_server(args))

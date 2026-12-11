@@ -41,6 +41,7 @@ class PullSession:
     answered: int
 
     def __init__(self, limits: Limits) -> None:
+        limits.max_stream_bytes = 0
         self.conn = ServerConn(limits)
         self.cur = []
         self.done_reqs = []

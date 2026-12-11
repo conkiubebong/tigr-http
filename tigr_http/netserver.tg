@@ -1,0 +1,1027 @@
+"""An HTTP/1.1 server over tigr-net sockets: many connections in one loop, request
+and response bodies in bounded pieces, limits and timeouts, graceful shutdown.
+
+Imports ``tigr_net``; build natively (``daomai build``), sockets do not work under
+``daomai run``. On Linux put the one-line ``tigr_net_sys.tg`` of tigr-net next to the
+program. Everything here is plain functions and concrete classes: no virtual calls,
+no module variables, so it builds for windows-x64 and linux-x64.
+
+The server owns the sockets and the sans-IO ``ServerConn`` of each connection; the
+program owns the decisions. It asks for work in a loop:
+
+    srv = http_listen("127.0.0.1:8080", ServerConfig())
+    while True:
+        ev = srv.poll(100)                       # I/O happens here; one event per call
+        if ev.kind == SE_REQUEST:                # a whole request (body in ev.request.body)
+            srv.respond(ev.conn_id, text_response(200, "hello\\n"))
+
+Large bodies. With ``cfg.stream_over >= 0`` a request whose body is longer than that
+(or chunked) arrives as ``SE_HEAD``, then ``SE_DATA`` pieces, then ``SE_END``; nothing
+is held, so a 100 MB upload costs one buffer. Answer ``Expect: 100-continue`` with
+``send_continue``. A response of known length is sent with ``respond_stream(id, resp,
+length)`` and ``send(id, bytes)`` pieces (``can_send`` says when the connection can
+take more, ``SE_DRAINED`` fires when its queue empties); an unknown length uses
+``length = -1`` (chunked). ``finish(id)`` ends it. Files and ranges: ``serve_plan``
+with the file adapters (``tigr_http.static_windows`` / ``static_linux``).
+
+Limits and graceful behavior (``ServerConfig``): connections beyond ``max_connections``
+get ``503``; a head that is not complete after ``head_timeout_ms`` gets ``408``; an idle
+keep-alive connection is closed after ``idle_timeout_ms``; a stalled body gets ``408``
+after ``body_timeout_ms``; a peer that does not read for ``write_timeout_ms`` is
+dropped; a connection is closed after ``max_requests_per_conn`` requests; the bytes
+buffered per connection are bounded. ``shutdown(grace_ms)`` stops accepting, lets
+running exchanges finish (``Connection: close``) and closes the rest at the deadline.
+
+Replacing the transport (TLS). ``cfg.layered = True`` makes the server pass bytes
+instead of using them: ciphertext read from a socket is kept for ``take_cipher_in``
+(announced by ``SE_CIPHER``), plain bytes go in with ``feed_plain``, the HTTP output
+waits in ``take_plain_out`` (announced by ``SE_PLAIN``) and the bytes to write to the
+socket go in with ``queue_cipher_out``. A TLS engine (tigr-tls ``Connection``) sits
+between the two in a few lines; see ``tigr_http.tls_glue``. The core never imports TLS.
+"""
+
+from tigr_net import Conn, Listener, Poller, listen, now_ms, err_name
+from tigr_net import READABLE, WRITABLE, EV_READ, EV_WRITE, EV_ERROR, EV_HUP
+from tigr_net import NET_E_WOULDBLOCK, NET_E_INTR
+from tigr_http.conn import (
+    ServerConn,
+    Event,
+    EV_NEED_DATA,
+    EV_PAUSED,
+    EV_HEAD,
+    EV_DATA,
+    EV_END,
+    EV_CLOSED,
+    EV_ERROR as HTTP_EV_ERROR,
+    PH_HEAD,
+    PH_RESPOND,
+    PH_STREAMING,
+    PH_UPGRADED,
+    PH_CLOSED,
+)
+from tigr_http.headers import Headers
+from tigr_http.serve import ContentInfo, ServePlan, BodyCursor, plan_content, make_boundary
+from tigr_http.message import Limits, Request, Response, text_response
+from tigr_http._bytes import append_bytes, utf8
+
+SE_NONE: int = 0
+SE_REQUEST: int = 1
+SE_HEAD: int = 2
+SE_DATA: int = 3
+SE_END: int = 4
+SE_OPEN: int = 5
+SE_CLOSED: int = 6
+SE_CIPHER: int = 7
+SE_PLAIN: int = 8
+SE_DRAINED: int = 9
+SE_UPGRADED: int = 10
+
+_S_IDLE: int = 0
+_S_HEAD: int = 1
+_S_BODY: int = 2
+_S_WAIT: int = 3
+_S_SEND: int = 4
+_S_LINGER: int = 5
+
+_CHUNK: int = 65536
+
+
+def _zeros(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+
+def _zeros_int(n: int) -> list[int]:
+    out: list[int] = [0 for i in range(n)]
+    return out
+
+
+class ServeJob:
+    """A response body being produced piece by piece from a ``ServePlan``: from memory
+    (``data``) or from a file (``path``; the file adapters read it)."""
+
+    conn_id: int
+    plan: ServePlan
+    cursor: BodyCursor
+    data: list[int]
+    path: str
+    memory: bool
+    finished: bool
+
+    def __init__(self, conn_id: int, plan: ServePlan, data: list[int], path: str) -> None:
+        self.conn_id = conn_id
+        self.plan = plan
+        self.cursor = BodyCursor()
+        self.data = data
+        self.path = path
+        self.memory = path == ""
+        self.finished = False
+
+
+class ServerConfig:
+    """Settings of an ``HttpServer``. Change fields after construction.
+
+    Sizes are bytes, times milliseconds. ``stream_over`` below 0 never streams (every
+    request is delivered whole as ``SE_REQUEST``); 0 or more streams requests whose
+    declared body is larger than that, and every chunked request. ``max_stream_bytes``
+    caps a streamed body (0 = ``max_body_bytes``).
+    """
+
+    max_connections: int
+    max_requests_per_conn: int
+    head_timeout_ms: int
+    idle_timeout_ms: int
+    body_timeout_ms: int
+    write_timeout_ms: int
+    linger_ms: int
+    max_head_bytes: int
+    max_headers: int
+    max_line_bytes: int
+    max_body_bytes: int
+    max_stream_bytes: int
+    stream_over: int
+    max_output_pending: int
+    max_input_buffered: int
+    backlog: int
+    layered: bool
+
+    def __init__(self) -> None:
+        self.max_connections = 1024
+        self.max_requests_per_conn = 10000
+        self.head_timeout_ms = 10000
+        self.idle_timeout_ms = 60000
+        self.body_timeout_ms = 30000
+        self.write_timeout_ms = 30000
+        self.linger_ms = 1000
+        self.max_head_bytes = 65536
+        self.max_headers = 100
+        self.max_line_bytes = 16384
+        self.max_body_bytes = 10485760
+        self.max_stream_bytes = 0
+        self.stream_over = -1
+        self.max_output_pending = 262144
+        self.max_input_buffered = 1048576
+        self.backlog = 128
+        self.layered = False
+
+    def copy(self) -> ServerConfig:
+        """An independent copy (a server keeps its own)."""
+        c: ServerConfig = ServerConfig()
+        c.max_connections = self.max_connections
+        c.max_requests_per_conn = self.max_requests_per_conn
+        c.head_timeout_ms = self.head_timeout_ms
+        c.idle_timeout_ms = self.idle_timeout_ms
+        c.body_timeout_ms = self.body_timeout_ms
+        c.write_timeout_ms = self.write_timeout_ms
+        c.linger_ms = self.linger_ms
+        c.max_head_bytes = self.max_head_bytes
+        c.max_headers = self.max_headers
+        c.max_line_bytes = self.max_line_bytes
+        c.max_body_bytes = self.max_body_bytes
+        c.max_stream_bytes = self.max_stream_bytes
+        c.stream_over = self.stream_over
+        c.max_output_pending = self.max_output_pending
+        c.max_input_buffered = self.max_input_buffered
+        c.backlog = self.backlog
+        c.layered = self.layered
+        return c
+
+    def make_limits(self) -> Limits:
+        """A fresh ``Limits`` for one connection."""
+        return Limits(self.max_head_bytes, self.max_headers, self.max_body_bytes, self.max_line_bytes, 8192, 1024, self.max_stream_bytes)
+
+
+class ServerEvent:
+    """What ``poll`` reports. ``kind`` is an ``SE_*`` constant; ``conn_id`` names the
+    connection. ``request`` is set for SE_REQUEST and SE_HEAD (without a body for
+    SE_HEAD), ``data`` for SE_DATA, ``trailers`` for SE_END, ``expect_continue`` for
+    SE_HEAD."""
+
+    kind: int
+    conn_id: int
+    request: Request
+    data: list[int]
+    trailers: Headers
+    expect_continue: bool
+
+    def __init__(self, kind: int, conn_id: int = 0) -> None:
+        self.kind = kind
+        self.conn_id = conn_id
+        self.request = Request()
+        self.data = []
+        self.trailers = Headers()
+        self.expect_continue = False
+
+
+class _Slot:
+    id: int
+    conn: Conn
+    sess: ServerConn
+    outq: list[int]
+    outpos: int
+    phase: int
+    streamed: bool
+    cur: list[Request]
+    served: int
+    closing: bool
+    fin_sent: bool
+    peer_eof: bool
+    start_ms: int
+    since_ms: int
+    last_read_ms: int
+    last_write_ms: int
+    linger_until: int
+    cipher_in: list[int]
+    plain_out: list[int]
+    cipher_flag: bool
+    plain_flag: bool
+    want_drained: bool
+    upgraded: bool
+
+    def __init__(self, id: int, conn: Conn, limits: Limits, now: int) -> None:
+        self.id = id
+        self.conn = conn
+        self.sess = ServerConn(limits)
+        self.outq = []
+        self.outpos = 0
+        self.phase = _S_IDLE
+        self.streamed = False
+        self.cur = []
+        self.served = 0
+        self.closing = False
+        self.fin_sent = False
+        self.peer_eof = False
+        self.start_ms = now
+        self.since_ms = now
+        self.last_read_ms = now
+        self.last_write_ms = now
+        self.linger_until = 0
+        self.cipher_in = []
+        self.plain_out = []
+        self.cipher_flag = False
+        self.plain_flag = False
+        self.want_drained = False
+        self.upgraded = False
+
+    def pending(self) -> int:
+        return len(self.outq) - self.outpos
+
+
+class HttpServer:
+    """The listening socket, the connections and the event queue."""
+
+    cfg: ServerConfig
+    listener: Listener
+    poller: Poller
+    slots: list[_Slot]
+    index: dict[int, int]
+    next_id: int
+    evq_in: list[ServerEvent]
+    evq_out: list[ServerEvent]
+    rbuf: list[u8]
+    wbuf: list[u8]
+    stopping: bool
+    drain_deadline: int
+    accepted: int
+    rejected: int
+    requests: int
+    jobs: list[ServeJob]
+    dead_slots: list[_Slot]
+    dead_jobs: list[ServeJob]
+
+    def __init__(self, cfg: ServerConfig, listener: Listener) -> None:
+        self.poller = Poller()
+        if listener.err == 0:
+            self.poller.add(listener.fd, 0, READABLE)
+        self.cfg = cfg
+        self.listener = listener
+        self.slots = []
+        self.index = {}
+        self.next_id = 1
+        self.evq_in = []
+        self.evq_out = []
+        self.rbuf = _zeros(_CHUNK)
+        self.wbuf = _zeros(_CHUNK)
+        self.stopping = False
+        self.drain_deadline = 0
+        self.accepted = 0
+        self.rejected = 0
+        self.requests = 0
+        self.jobs = []
+        self.dead_slots = []
+        self.dead_jobs = []
+
+    def ok(self) -> bool:
+        """False when the listening socket could not be opened."""
+        return self.listener.err == 0
+
+    def port(self) -> int:
+        """The port the server listens on (useful after listening on port 0)."""
+        return self.listener.addr().port
+
+    def connections(self) -> int:
+        return len(self.slots)
+
+    def is_done(self) -> bool:
+        """True after ``shutdown`` once every connection is gone."""
+        return self.stopping and len(self.slots) == 0
+
+    # ---- the loop --------------------------------------------------------
+
+    def poll(self, timeout_ms: int) -> ServerEvent:
+        """Do I/O for up to ``timeout_ms`` and return the next event (kind SE_NONE
+        when there is none). Call it again and again; it is the loop of the server."""
+        self.dead_slots = []
+        self.dead_jobs = []
+        ev: ServerEvent = self._pop_event()
+        if ev.kind != SE_NONE:
+            return ev
+        self._pump_jobs()
+        ev = self._pop_event()
+        if ev.kind != SE_NONE:
+            return ev
+        now: int = now_ms()
+        self._check_timeouts(now)
+        ev = self._pop_event()
+        if ev.kind != SE_NONE:
+            return ev
+        self._sync_interest()
+        wait: int = timeout_ms
+        if len(self.jobs) > 0 and self._jobs_ready():
+            wait = 0
+        n: int = self.poller.wait(wait)
+        i: int = 0
+        while i < n:
+            tok: int = self.poller.token(i)
+            evs: int = self.poller.events(i)
+            if tok == 0:
+                self._accept_all()
+            else:
+                self._service(tok, evs)
+            i += 1
+        self._pump_jobs()
+        return self._pop_event()
+
+    def _pop_event(self) -> ServerEvent:
+        if len(self.evq_out) == 0:
+            while len(self.evq_in) > 0:
+                moved: ServerEvent = self.evq_in.pop()
+                self.evq_out.append(moved)
+        if len(self.evq_out) > 0:
+            return self.evq_out.pop()
+        return ServerEvent(SE_NONE)
+
+    def _push(self, kind: int, conn_id: int) -> ServerEvent:
+        """Make an event; the caller fills it in and hands it to ``_emit``."""
+        return ServerEvent(kind, conn_id)
+
+    def _find(self, conn_id: int) -> int:
+        if conn_id in self.index:
+            return self.index[conn_id]
+        return -1
+
+    def _remove(self, pos: int) -> None:
+        cid: int = self.slots[pos].id
+        if not self.slots[pos].conn.closed:
+            self.poller.remove(self.slots[pos].conn.fd)
+            self.slots[pos].conn.close()
+        del self.index[cid]
+        last: _Slot = self.slots.pop()
+        if pos < len(self.slots):
+            self.index[last.id] = pos
+            self.slots[pos] = last
+        else:
+            self.dead_slots.append(last)
+        ev: ServerEvent = ServerEvent(SE_CLOSED, cid)
+        self.evq_in.append(ev)
+
+    def _close_slot(self, conn_id: int) -> None:
+        p: int = self._find(conn_id)
+        if p >= 0:
+            self._remove(p)
+
+    def _accept_all(self) -> None:
+        n: int = 0
+        while n < 64:
+            c: Conn = self.listener.try_accept()
+            if c.err != 0:
+                return
+            n += 1
+            if self.stopping or len(self.slots) >= self.cfg.max_connections:
+                self._reject(c)
+                continue
+            self.accepted += 1
+            now: int = now_ms()
+            cid: int = self.next_id
+            self.next_id += 1
+            self.poller.add(c.fd, cid, READABLE)
+            lim: Limits = self.cfg.make_limits()
+            s: _Slot = _Slot(cid, c, lim, now)
+            self.slots.append(s)
+            self.index[cid] = len(self.slots) - 1
+            ev: ServerEvent = ServerEvent(SE_OPEN, cid)
+            self.evq_in.append(ev)
+
+    def _reject(self, c: Conn) -> None:
+        self.rejected += 1
+        text: list[int] = utf8("HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 21\r\n\r\nserver is overloaded\n")
+        k: int = 0
+        while k < len(text):
+            self.wbuf[k] = u8(text[k])
+            k += 1
+        c.try_write(self.wbuf, 0, len(text))
+        c.close()
+
+    def _sync_interest(self) -> None:
+        i: int = 0
+        n: int = len(self.slots)
+        while i < n:
+            s: _Slot = self.slots[i]
+            want: int = 0
+            if not s.fin_sent or s.phase == _S_LINGER:
+                want = READABLE
+            if s.phase == _S_WAIT or s.phase == _S_SEND:
+                if s.sess.pending() >= self.cfg.max_input_buffered:
+                    want = 0
+            if s.pending() > 0:
+                want = want | WRITABLE
+            self.poller.modify(s.conn.fd, want)
+            i += 1
+
+    def _service(self, tok: int, evs: int) -> None:
+        p: int = self._find(tok)
+        if p < 0:
+            return
+        if (evs & EV_READ) != 0:
+            self._on_readable(p)
+            p = self._find(tok)
+            if p < 0:
+                return
+        if (evs & EV_WRITE) != 0:
+            self._on_writable(p)
+            p = self._find(tok)
+            if p < 0:
+                return
+        if (evs & EV_ERROR) != 0 and (evs & EV_READ) == 0:
+            self._remove(p)
+
+    # ---- reading ---------------------------------------------------------
+
+    def _on_readable(self, p: int) -> None:
+        now: int = now_ms()
+        n: int = self.slots[p].conn.try_read(self.rbuf, 0, _CHUNK)
+        if n == -NET_E_WOULDBLOCK or n == -NET_E_INTR:
+            return
+        if n < 0:
+            self._remove(p)
+            return
+        if self.slots[p].phase == _S_LINGER:
+            if n == 0:
+                self._remove(p)
+            return
+        if n == 0:
+            self._on_eof(p)
+            return
+        data: list[int] = _zeros_int(n)
+        i: int = 0
+        while i < n:
+            data[i] = int(self.rbuf[i])
+            i += 1
+        self.slots[p].last_read_ms = now
+        if self.cfg.layered:
+            append_bytes(self.slots[p].cipher_in, data)
+            if not self.slots[p].cipher_flag:
+                self.slots[p].cipher_flag = True
+                ev: ServerEvent = ServerEvent(SE_CIPHER, self.slots[p].id)
+                self.evq_in.append(ev)
+            return
+        self._ingest(p, data)
+
+    def _on_eof(self, p: int) -> None:
+        s: _Slot = self.slots[p]
+        s.peer_eof = True
+        if self.cfg.layered:
+            ev: ServerEvent = ServerEvent(SE_CIPHER, s.id)
+            self.evq_in.append(ev)
+            return
+        self._ingest_eof(p)
+
+    def _ingest(self, p: int, data: list[int]) -> None:
+        if self.slots[p].upgraded:
+            return
+        self.slots[p].sess.receive(data)
+        self._drive(p)
+
+    def _ingest_eof(self, p: int) -> None:
+        self.slots[p].sess.receive_eof()
+        cid: int = self.slots[p].id
+        self._drive(p)
+        p2: int = self._find(cid)
+        if p2 < 0:
+            return
+        s: _Slot = self.slots[p2]
+        if s.phase == _S_IDLE or s.phase == _S_HEAD or s.phase == _S_BODY:
+            self._remove(p2)
+        elif s.pending() == 0 and s.phase != _S_WAIT and s.phase != _S_SEND:
+            self._remove(p2)
+
+    def _stream_decision(self, req: Request) -> bool:
+        """Should this request body be handed on in pieces?"""
+        if self.cfg.stream_over < 0:
+            return False
+        te: str = req.headers.get("Transfer-Encoding")
+        if te != "":
+            return True
+        cl: str = req.headers.get("Content-Length")
+        if cl == "":
+            return False
+        n: int = 0
+        for ch in cl:
+            if ch < "0" or ch > "9":
+                return False
+            n = n * 10 + ord(ch) - 48
+            if n > 1000000000000:
+                break
+        return n > self.cfg.stream_over
+
+    def _drive(self, p: int) -> None:
+        """Run the connection's state machine as far as the buffered bytes allow."""
+        while True:
+            if p >= len(self.slots):
+                return
+            e: Event = self.slots[p].sess.poll()
+            k: int = e.kind
+            if k == EV_NEED_DATA:
+                s0: _Slot = self.slots[p]
+                if s0.phase == _S_IDLE and s0.sess.pending() > 0:
+                    s0.phase = _S_HEAD
+                    s0.since_ms = now_ms()
+                return
+            if k == EV_PAUSED:
+                return
+            if k == EV_CLOSED:
+                s1: _Slot = self.slots[p]
+                if s1.pending() == 0 and s1.phase != _S_WAIT and s1.phase != _S_SEND:
+                    self._remove(p)
+                else:
+                    s1.closing = True
+                return
+            if k == EV_HEAD:
+                req: Request = e.request.copy()
+                self.requests += 1
+                streamed: bool = self._stream_decision(req)
+                self.slots[p].streamed = streamed
+                self.slots[p].phase = _S_BODY
+                self.slots[p].last_read_ms = now_ms()
+                if streamed:
+                    hev: ServerEvent = ServerEvent(SE_HEAD, self.slots[p].id)
+                    hev.request = req
+                    hev.expect_continue = e.expect_continue
+                    self.evq_in.append(hev)
+                else:
+                    self.slots[p].cur.append(req)
+                    if e.expect_continue:
+                        self._queue(p, self.slots[p].sess.interim_continue())
+            elif k == EV_DATA:
+                if self.slots[p].streamed:
+                    dev: ServerEvent = ServerEvent(SE_DATA, self.slots[p].id)
+                    dev.data = e.data[0:len(e.data)]
+                    self.evq_in.append(dev)
+                elif len(self.slots[p].cur) > 0:
+                    append_bytes(self.slots[p].cur[0].body, e.data)
+            elif k == EV_END:
+                self.slots[p].phase = _S_WAIT
+                if self.slots[p].streamed:
+                    eev: ServerEvent = ServerEvent(SE_END, self.slots[p].id)
+                    eev.trailers = e.trailers.copy()
+                    self.evq_in.append(eev)
+                else:
+                    done: Request = self.slots[p].cur.pop()
+                    for ti in range(len(e.trailers.names)):
+                        done.trailers.add(e.trailers.names[ti], e.trailers.values[ti])
+                    rev: ServerEvent = ServerEvent(SE_REQUEST, self.slots[p].id)
+                    rev.request = done
+                    self.evq_in.append(rev)
+                return
+            elif k == HTTP_EV_ERROR:
+                s2: _Slot = self.slots[p]
+                if s2.sess.phase == PH_RESPOND:
+                    status: int = e.status
+                    out: list[int] = s2.sess.respond_error(status, e.error)
+                    self._queue(p, out)
+                    s2.closing = True
+                    s2.phase = _S_SEND
+                else:
+                    self._remove(p)
+                return
+
+    # ---- writing ---------------------------------------------------------
+
+    def _queue(self, p: int, data: list[int]) -> None:
+        """Queue HTTP output bytes of connection ``p`` (plain: through the layer when layered)."""
+        if len(data) == 0:
+            return
+        s: _Slot = self.slots[p]
+        if self.cfg.layered:
+            append_bytes(s.plain_out, data)
+            if not s.plain_flag:
+                s.plain_flag = True
+                ev: ServerEvent = ServerEvent(SE_PLAIN, s.id)
+                self.evq_in.append(ev)
+            return
+        self._socket_queue(p, data)
+
+    def _socket_queue(self, p: int, data: list[int]) -> None:
+        s: _Slot = self.slots[p]
+        if s.outpos >= len(s.outq):
+            s.outq = data[0:len(data)]
+            s.outpos = 0
+            s.last_write_ms = now_ms()
+        else:
+            append_bytes(s.outq, data)
+
+    def _on_writable(self, p: int) -> None:
+        n: int = self.slots[p].pending()
+        if n == 0:
+            self._after_flush(p)
+            return
+        if n > _CHUNK:
+            n = _CHUNK
+        i: int = 0
+        at: int = self.slots[p].outpos
+        while i < n:
+            self.wbuf[i] = u8(self.slots[p].outq[at + i])
+            i += 1
+        w: int = self.slots[p].conn.try_write(self.wbuf, 0, n)
+        if w == -NET_E_WOULDBLOCK or w == -NET_E_INTR:
+            return
+        if w < 0:
+            self._remove(p)
+            return
+        self.slots[p].outpos = at + w
+        self.slots[p].last_write_ms = now_ms()
+        if self.slots[p].outpos >= len(self.slots[p].outq):
+            self.slots[p].outq = []
+            self.slots[p].outpos = 0
+        elif self.slots[p].outpos > 1048576:
+            rest: list[int] = self.slots[p].outq[self.slots[p].outpos:]
+            self.slots[p].outq = rest
+            self.slots[p].outpos = 0
+        if self.slots[p].pending() == 0:
+            self._after_flush(p)
+
+    def _after_flush(self, p: int) -> None:
+        s: _Slot = self.slots[p]
+        if s.want_drained and s.pending() == 0:
+            s.want_drained = False
+            ev: ServerEvent = ServerEvent(SE_DRAINED, s.id)
+            self.evq_in.append(ev)
+        if s.closing and not s.fin_sent and s.pending() == 0 and len(s.plain_out) == 0:
+            s.fin_sent = True
+            s.phase = _S_LINGER
+            s.linger_until = now_ms() + self.cfg.linger_ms
+            s.conn.shutdown_write()
+
+    # ---- timeouts and shutdown ----------------------------------------------
+
+    def _check_timeouts(self, now: int) -> None:
+        i: int = len(self.slots) - 1
+        while i >= 0:
+            if i >= len(self.slots):
+                i -= 1
+                continue
+            s: _Slot = self.slots[i]
+            ph: int = s.phase
+            if ph == _S_LINGER:
+                if now >= s.linger_until:
+                    self._remove(i)
+            elif s.pending() > 0 and now - s.last_write_ms > self.cfg.write_timeout_ms:
+                self._remove(i)
+            elif ph == _S_IDLE and now - s.since_ms > self.cfg.idle_timeout_ms:
+                self._remove(i)
+            elif ph == _S_HEAD and now - s.since_ms > self.cfg.head_timeout_ms:
+                self._timeout_408(i)
+            elif ph == _S_BODY and now - s.last_read_ms > self.cfg.body_timeout_ms:
+                self._timeout_408(i)
+            elif self.stopping and now >= self.drain_deadline:
+                self._remove(i)
+            i -= 1
+
+    def _timeout_408(self, p: int) -> None:
+        out: list[int] = self.slots[p].sess.respond_error(408, "request timeout")
+        if len(out) == 0:
+            self._remove(p)
+            return
+        self.slots[p].closing = True
+        self.slots[p].phase = _S_SEND
+        self._queue(p, out)
+
+    def shutdown(self, grace_ms: int) -> None:
+        """Stop accepting; let running exchanges finish (their responses say
+        ``Connection: close``); close idle connections now and the rest after ``grace_ms``."""
+        if self.stopping:
+            return
+        self.stopping = True
+        self.drain_deadline = now_ms() + grace_ms
+        if not self.listener.closed:
+            self.poller.remove(self.listener.fd)
+            self.listener.close()
+        i: int = len(self.slots) - 1
+        while i >= 0:
+            s: _Slot = self.slots[i]
+            s.sess.close_after = True
+            if s.phase == _S_IDLE and s.pending() == 0:
+                self._remove(i)
+            i -= 1
+
+    # ---- answering ---------------------------------------------------------
+
+    def _mark_close_limits(self, p: int) -> None:
+        s: _Slot = self.slots[p]
+        if s.served + 1 >= self.cfg.max_requests_per_conn or self.stopping:
+            s.sess.close_after = True
+
+    def _response_finished(self, p: int) -> None:
+        s: _Slot = self.slots[p]
+        s.served += 1
+        s.streamed = False
+        if s.sess.phase == PH_UPGRADED:
+            s.upgraded = True
+            s.phase = _S_IDLE
+            ev: ServerEvent = ServerEvent(SE_UPGRADED, s.id)
+            self.evq_in.append(ev)
+            return
+        if s.sess.is_closed():
+            s.closing = True
+            s.phase = _S_SEND
+            if s.pending() == 0 and len(s.plain_out) == 0:
+                self._after_flush(p)
+            return
+        s.phase = _S_IDLE
+        s.since_ms = now_ms()
+        self._drive(p)
+
+    def respond(self, conn_id: int, resp: Response) -> bool:
+        """Answer the request of ``conn_id`` with a whole response. False when the
+        connection is gone or no request is waiting."""
+        p: int = self._find(conn_id)
+        if p < 0 or self.slots[p].sess.phase != PH_RESPOND:
+            return False
+        self._mark_close_limits(p)
+        out: list[int] = self.slots[p].sess.respond(resp)
+        self._queue(p, out)
+        self._response_finished(p)
+        return True
+
+    def respond_stream(self, conn_id: int, resp: Response, length: int) -> bool:
+        """Start a response whose body follows in pieces (``send``, then ``finish``):
+        ``length`` bytes when known (``Content-Length``), -1 for chunked."""
+        p: int = self._find(conn_id)
+        if p < 0 or self.slots[p].sess.phase != PH_RESPOND:
+            return False
+        self._mark_close_limits(p)
+        out: list[int] = []
+        if length >= 0:
+            out = self.slots[p].sess.respond_length_head(resp, length)
+        else:
+            out = self.slots[p].sess.respond_stream_head(resp)
+        self._queue(p, out)
+        if self.slots[p].sess.phase == PH_STREAMING:
+            self.slots[p].phase = _S_SEND
+        else:
+            self._response_finished(p)
+        return True
+
+    def send(self, conn_id: int, data: list[int]) -> int:
+        """A piece of a streamed response. Returns the bytes now waiting to be written
+        (compare with ``max_output_pending``), or -1 when there is no such stream."""
+        p: int = self._find(conn_id)
+        if p < 0 or self.slots[p].sess.phase != PH_STREAMING:
+            return -1
+        out: list[int] = self.slots[p].sess.respond_stream_data(data)
+        self._queue(p, out)
+        if self.slots[p].sess.phase != PH_STREAMING:
+            self._response_finished(p)
+        return self.pending(conn_id)
+
+    def finish(self, conn_id: int) -> bool:
+        """End a streamed response."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return False
+        if self.slots[p].sess.phase != PH_STREAMING:
+            return True
+        out: list[int] = self.slots[p].sess.respond_stream_end(Headers())
+        self._queue(p, out)
+        self._response_finished(p)
+        return True
+
+    def send_continue(self, conn_id: int) -> bool:
+        """Send ``100 Continue`` for a streamed request that asked for it."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return False
+        self._queue(p, self.slots[p].sess.interim_continue())
+        return True
+
+    def reject(self, conn_id: int, status: int, text: str) -> bool:
+        """Answer a request with an error and close the connection after it (use it
+        to refuse a large upload from its head, before the body is read)."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return False
+        out: list[int] = self.slots[p].sess.respond_error(status, text)
+        self.slots[p].closing = True
+        self.slots[p].phase = _S_SEND
+        self._queue(p, out)
+        return True
+
+    def pending(self, conn_id: int) -> int:
+        """Bytes queued for ``conn_id`` and not yet written."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return 0
+        return self.slots[p].pending() + len(self.slots[p].plain_out)
+
+    def can_send(self, conn_id: int) -> bool:
+        """True when more of a streamed response may be queued."""
+        return self.pending(conn_id) < self.cfg.max_output_pending
+
+    def want_drained(self, conn_id: int) -> None:
+        """Ask for an ``SE_DRAINED`` event when the queue of ``conn_id`` is empty."""
+        p: int = self._find(conn_id)
+        if p >= 0:
+            self.slots[p].want_drained = True
+            if self.slots[p].pending() == 0:
+                self.slots[p].want_drained = False
+                ev: ServerEvent = ServerEvent(SE_DRAINED, conn_id)
+                self.evq_in.append(ev)
+
+    def close(self, conn_id: int) -> None:
+        """Drop a connection at once."""
+        self._close_slot(conn_id)
+
+    def remote(self, conn_id: int) -> str:
+        """The peer address of ``conn_id`` as text, or an empty string."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return ""
+        return self.slots[p].conn.remote_addr().text()
+
+    def take_upgraded(self, conn_id: int) -> list[int]:
+        """After a ``101`` response: the bytes already received for the next protocol.
+        The socket stays open; ``detach`` hands it to the new protocol."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return []
+        return self.slots[p].sess.take_buffered()
+
+    def flush_blocking(self, conn_id: int, timeout_ms: int) -> bool:
+        """Write everything queued for ``conn_id`` now, waiting up to ``timeout_ms``."""
+        deadline: int = now_ms() + timeout_ms
+        while self.pending(conn_id) > 0 and now_ms() < deadline:
+            p: int = self._find(conn_id)
+            if p < 0:
+                return False
+            self._on_writable(p)
+            if self._find(conn_id) < 0:
+                return False
+        return self.pending(conn_id) == 0
+
+    # ---- the replaceable transport (layered mode) ----------------------------
+
+    def take_cipher_in(self, conn_id: int) -> list[int]:
+        """Bytes read from the socket and not yet handed to the security layer."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return []
+        s: _Slot = self.slots[p]
+        out: list[int] = s.cipher_in[0:len(s.cipher_in)]
+        s.cipher_in = []
+        s.cipher_flag = False
+        return out
+
+    def cipher_eof(self, conn_id: int) -> bool:
+        """True when the peer closed the socket (the layer should see end of stream)."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return True
+        return self.slots[p].peer_eof
+
+    def feed_plain(self, conn_id: int, data: list[int]) -> None:
+        """Decrypted bytes for the HTTP connection."""
+        p: int = self._find(conn_id)
+        if p >= 0:
+            self._ingest(p, data)
+
+    def feed_plain_eof(self, conn_id: int) -> None:
+        """The security layer saw the end of the stream."""
+        p: int = self._find(conn_id)
+        if p >= 0:
+            self._ingest_eof(p)
+
+    def take_plain_out(self, conn_id: int) -> list[int]:
+        """HTTP output waiting to go through the security layer."""
+        p: int = self._find(conn_id)
+        if p < 0:
+            return []
+        s: _Slot = self.slots[p]
+        out: list[int] = s.plain_out[0:len(s.plain_out)]
+        s.plain_out = []
+        s.plain_flag = False
+        return out
+
+    def queue_cipher_out(self, conn_id: int, data: list[int]) -> None:
+        """Bytes for the socket (the layer's output)."""
+        p: int = self._find(conn_id)
+        if p >= 0:
+            self._socket_queue(p, data)
+
+    def finish_layer_close(self, conn_id: int) -> None:
+        """Close the connection once everything queued is written."""
+        p: int = self._find(conn_id)
+        if p >= 0:
+            self.slots[p].closing = True
+            if self.slots[p].pending() == 0:
+                self._after_flush(p)
+
+    # ---- file and buffer jobs (see tigr_http.static_*) ------------------------
+
+    def _pump_jobs(self) -> None:
+        j: int = 0
+        while j < len(self.jobs):
+            cid: int = self.jobs[j].conn_id
+            p: int = self._find(cid)
+            if p < 0 or self.slots[p].sess.phase != PH_STREAMING:
+                self.jobs[j].finished = True
+            if self.jobs[j].finished:
+                last_job: ServeJob = self.jobs.pop()
+                if j < len(self.jobs):
+                    self.jobs[j] = last_job
+                else:
+                    self.dead_jobs.append(last_job)
+                continue
+            if self.jobs[j].memory and self.can_send(cid):
+                self._memory_step(j)
+            j += 1
+
+    def _jobs_ready(self) -> bool:
+        j: int = 0
+        while j < len(self.jobs):
+            if self.can_send(self.jobs[j].conn_id):
+                return True
+            j += 1
+        return False
+
+    def _memory_step(self, j: int) -> None:
+        cid: int = self.jobs[j].conn_id
+        k: int = self.jobs[j].cursor.advance(self.jobs[j].plan, 65536)
+        if k == 0:
+            self.jobs[j].finished = True
+            self.finish(cid)
+            return
+        piece: list[int] = []
+        if k == 1:
+            piece = self.jobs[j].cursor.data[0:len(self.jobs[j].cursor.data)]
+        else:
+            off: int = self.jobs[j].cursor.offset
+            cnt: int = self.jobs[j].cursor.count
+            piece = self.jobs[j].data[off:off + cnt]
+        self.send(cid, piece)
+
+    def serve_bytes(self, conn_id: int, req: Request, data: list[int], content_type: str, modtime: int, etag: str) -> bool:
+        """Answer ``req`` with ``data`` using ``plan_content`` (ranges, ``If-None-Match``,
+        ``304``, ``HEAD``...) and stream the selected bytes; for contents already in memory."""
+        info: ContentInfo = ContentInfo(len(data), modtime, etag, content_type)
+        plan: ServePlan = plan_content(req, info, make_boundary(self.requests + conn_id))
+        ok: bool = self.begin_plan(conn_id, plan)
+        if ok and plan_has_body(plan):
+            mem: list[int] = data[0:len(data)]
+            job: ServeJob = ServeJob(conn_id, plan, mem, "")
+            self.jobs.append(job)
+        return ok
+
+    def begin_plan(self, conn_id: int, plan: ServePlan) -> bool:
+        """Send the head of a ``ServePlan`` (or its whole answer for 304, 412, 416).
+        When ``plan_has_body(plan)`` the body follows: add a ``ServeJob`` to ``jobs``
+        (``serve_bytes`` and the file adapters do)."""
+        r: Response = plan.to_response()
+        r.headers.remove("Content-Length")
+        if plan.status != 200 and plan.status != 206:
+            return self.respond(conn_id, r)
+        return self.respond_stream(conn_id, r, plan.send_size)
+
+
+def plan_has_body(plan: ServePlan) -> bool:
+    """True when answering with ``plan`` involves body bytes still to be sent."""
+    return (plan.status == 200 or plan.status == 206) and not plan.head_only and plan.send_size > 0
+
+
+def http_listen(addr: str, cfg: ServerConfig) -> HttpServer:
+    """Open a listening socket and make a server. Check ``ok()``."""
+    ln: Listener = listen(addr, cfg.backlog)
+    return HttpServer(cfg.copy(), ln)

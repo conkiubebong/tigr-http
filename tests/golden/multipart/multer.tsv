@@ -1,0 +1,177 @@
+basic
+P	61			68656c6c6f
+P	62			776f726c64
+END
+file
+P	66	612e62696e	6170706c69636174696f6e2f6f637465742d73747265616d	000102fffe0d0a0a0d80
+END
+preamble_epilogue
+P	61			76
+END
+empty_body_crlf
+P	61			
+END
+empty_body_direct
+ERR
+empty_body_two
+P	61			2d2d58580d0a436f6e74656e742d446973706f736974696f6e3a20666f726d2d646174613b206e616d653d2262220d0a0d0a
+END
+boundary_prefix_in_data
+P	61			6c696e65
+ERR
+boundary_prefix_dash
+P	61			78
+ERR
+boundary_no_newline_in_data
+P	61			6162632d2d585820646566
+END
+data_ends_with_cr
+P	61			6162630d
+END
+data_with_crlf_end
+P	61			6162630d0a
+END
+lf_only
+ERR
+lf_headers_crlf_first
+ERR
+transport_padding
+P	61			68656c6c6f
+P	62			78
+END
+final_only
+END
+final_only_nonl
+END
+final_padded
+END
+empty_input
+ERR
+no_boundary
+ERR
+boundary_no_newline
+ERR
+trunc_in_headers
+ERR
+trunc_in_headers2
+ERR
+trunc_in_body
+ERR
+trunc_in_body_cr
+ERR
+trunc_in_delim
+ERR
+trunc_after_delim
+P	61			68656c6c6f
+ERR
+trunc_after_delim_nl
+P	61			68656c6c6f
+ERR
+missing_final
+P	61			68656c6c6f
+ERR
+garbage_after_delim
+P	61			68656c6c6f
+ERR
+garbage_after_final
+P	61			68656c6c6f
+END
+final_then_more
+P	61			68656c6c6f
+END
+folded_header
+ERR
+header_no_colon
+ERR
+header_space_before_colon
+ERR
+header_first_line_space
+ERR
+header_ctl_in_value
+ERR
+header_tab_value
+P	61			76
+END
+header_empty_value
+P	61			76
+END
+header_repeated
+P	61			76
+END
+header_case
+P	61		746578742f706c61696e	76
+END
+no_headers
+ERR
+no_disposition
+P			746578742f706c61696e	626f6479
+END
+attachment
+P		782e747874		626f6479
+END
+name_unquoted
+P	616263			626f6479
+END
+name_escaped
+P	6122625c5c63	6422652e747874		626f6479
+END
+name_unicode
+P	636166c3a9	e282ac2e747874		626f6479
+END
+filename_star
+P	61			626f6479
+END
+filename_path
+P	61	2f6574632f706173737764		626f6479
+END
+dup_params
+P	61			626f6479
+END
+bad_disposition
+P				626f6479
+END
+boundary_punct
+P	61			76
+END
+boundary_dash
+P	61			76
+END
+boundary_long
+P	61			76
+END
+boundary_one
+P	61			7662
+ERR
+many_parts
+P	6131			31
+P	6132			32
+P	6133			33
+P	6134			34
+P	6135			35
+END
+nested_like
+P	6d		6d756c7469706172742f6d697865643b20626f756e646172793d5959	2d2d59590d0a436f6e74656e742d446973706f736974696f6e3a2066696c653b2066696c656e616d653d22612e747874220d0a0d0a78780d0a2d2d59592d2d0d0a
+END
+preamble_boundary_prefix
+ERR
+preamble_no_final_nl
+ERR
+final_boundary_in_preamble
+END
+cr_only_line_ends
+ERR
+crlf_in_data_many
+P	61			0d0a0d0a
+END
+dashes_in_data
+P	61			2d2d0d0a2d2d2d0d0a2d2d2d2d
+END
+data_starts_with_boundary
+P	61			2d2d58586e6f74
+END
+data_starts_with_dash_boundary_dash
+P	61			2d2d58582d78
+END
+qp_header
+P	61			683d43333d41396c6c6f
+END

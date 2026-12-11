@@ -1,3 +1,7 @@
 tests/golden/*.tsv text eol=lf
 tests/golden/cases.src text eol=lf
 
+tests/golden/**/*.tsv text eol=lf
+tests/golden/**/*.src text eol=lf
+tests/golden/**/*.go text eol=lf
+tests/golden/**/go.mod text eol=lf
