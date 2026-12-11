@@ -1,30 +1,37 @@
 {
-    "name":  "tigr-http",
-    "description":  "HTTP/1.1 for Tigr: sans-IO parser and serializer, streaming bodies, multipart/form-data, ranges and conditional requests, a tigr-net server and client with limits and graceful shutdown, static files, gzip, cookies, routing, handlers.",
-    "latest":  "v0.2.0",
-    "versions":  {
-                     "v0.1.22":  {
-                                     "url":  "https://github.com/conkiubebong/tigr-http/releases/download/v0.1.22/tigr-http-v0.1.22.zip",
-                                     "sha256":  "7da690d71680d7b31bbbeed4c13e412d7aaabb18eedcfaea9ab0700fff99c66c",
-                                     "date":  "2026-12-11",
-                                     "dependencies":  {
-
-                                                      }
-                                 },
-                     "v0.2.0":  {
-                                    "url":  "https://github.com/conkiubebong/tigr-http/releases/download/v0.2.0/tigr-http-v0.2.0.zip",
-                                    "sha256":  "e499aa6274e100d104ee8bc45d67205dcab55f47b0f96f1849513d271ea7794d",
-                                    "date":  "2026-12-12",
-                                    "dependencies":  {
-
-                                                     }
-                                }
-                 },
-    "imports":  [
-                    "tigr_http"
-                ],
-    "verified_targets":  [
-                             "windows-x64",
-                             "linux-x64"
-                         ]
+  "name": "tigr-http",
+  "description": "HTTP/1.1 for Tigr: sans-IO parser and serializer, streaming bodies, multipart/form-data, ranges and conditional requests, a tigr-net server and client with limits and graceful shutdown, static files, gzip, cookies, routing, handlers.",
+  "latest": "v0.3.0",
+  "versions": {
+    "v0.1.22": {
+      "url": "https://github.com/conkiubebong/tigr-http/releases/download/v0.1.22/tigr-http-v0.1.22.zip",
+      "sha256": "7da690d71680d7b31bbbeed4c13e412d7aaabb18eedcfaea9ab0700fff99c66c",
+      "date": "2026-12-11",
+      "dependencies": {}
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr-http/releases/download/v0.2.0/tigr-http-v0.2.0.zip",
+      "sha256": "e499aa6274e100d104ee8bc45d67205dcab55f47b0f96f1849513d271ea7794d",
+      "date": "2026-12-12",
+      "dependencies": {}
+    },
+    "v0.3.0": {
+      "url": "https://github.com/conkiubebong/tigr-http/releases/download/v0.3.0/tigr-http-v0.3.0.zip",
+      "sha256": "b4533a2bd4bc1350e46b8ef83a31e66d32c3285fec15be04757c7cd6fdef725c",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-net": "v0.2.1",
+        "tigr-fs": "v0.1.1",
+        "tigr-compression": "v0.2.0",
+        "tigr-cookie": "v0.1.0"
+      }
+    }
+  },
+  "imports": [
+    "tigr_http"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
