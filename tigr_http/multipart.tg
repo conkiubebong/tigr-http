@@ -1,0 +1,787 @@
+"""multipart/form-data and other multipart bodies (RFC 2046, RFC 7578): a streaming
+parser and a writer, both without I/O.
+
+``MultipartParser`` is fed the body in pieces of any size and answers with events:
+``MP_PART`` (the headers of a part), ``MP_DATA`` (a piece of its body), ``MP_PART_END``
+and ``MP_DONE``. Bodies are never collected: a 100 MB upload goes through a buffer
+of one piece, and the caller sends each ``MP_DATA`` to a file or any other sink.
+The decisions are those of Go ``mime/multipart.Reader``: a preamble before the
+first boundary and an epilogue after the last are ignored, a boundary is only a
+boundary when it is followed by white space, a line end or ``--``, lines that end
+in a bare LF are accepted when the first boundary line does, header lines may be
+folded. Limits bound the number of parts and the size of the headers.
+
+``MultipartWriter`` writes what Go ``mime/multipart.Writer`` writes, byte for byte
+(sorted header names, ``\\r\\n--boundary`` between parts, quote escaping in
+``Content-Disposition``); each call returns the bytes of the next piece so a file
+can be streamed between ``form_file_head`` and ``finish``.
+"""
+
+from tigr_http.headers import Headers
+from tigr_http._bytes import decode, utf8, append_bytes, trim_ows, is_token, ascii_lower
+from mime import parse_media_type, MediaType
+
+MP_NEED_DATA: int = 0
+MP_PART: int = 1
+MP_DATA: int = 2
+MP_PART_END: int = 3
+MP_DONE: int = 4
+MP_ERROR: int = 5
+
+_CONT: int = -1
+
+_ST_PREAMBLE: int = 0
+_ST_HEADERS: int = 1
+_ST_BODY: int = 2
+_ST_AFTER: int = 3
+_ST_DONE: int = 4
+_ST_FAILED: int = 5
+
+
+class MultipartLimits:
+    """Bounds for one multipart body.
+
+    ``max_parts`` parts (Go ``ReadForm`` uses 1000), ``max_header_bytes`` for the
+    header block of one part and ``max_headers`` header lines (Go: 10 MiB and
+    10000), ``max_line_bytes`` for a preamble or boundary line, ``max_chunk``
+    bytes in one ``MP_DATA`` event.
+    """
+
+    max_parts: int
+    max_header_bytes: int
+    max_headers: int
+    max_line_bytes: int
+    max_chunk: int
+
+    def __init__(self) -> None:
+        self.max_parts = 1000
+        self.max_header_bytes = 10485760
+        self.max_headers = 10000
+        self.max_line_bytes = 65536
+        self.max_chunk = 65536
+
+
+class MultipartPart:
+    """The header block of one part. ``index`` counts from 0."""
+
+    headers: Headers
+    index: int
+
+    def __init__(self, index: int) -> None:
+        self.headers = Headers()
+        self.index = index
+
+    def disposition(self) -> MediaType:
+        """The parsed ``Content-Disposition`` (Go ``mime.ParseMediaType``)."""
+        return parse_media_type(self.headers.get("Content-Disposition"))
+
+    def form_name(self) -> str:
+        """The ``name`` of a ``form-data`` part, else an empty string (Go ``FormName``)."""
+        mt: MediaType = self.disposition()
+        if mt.type != "form-data" or mt.subtype != "":
+            return ""
+        return mt.param("name")
+
+    def file_name(self) -> str:
+        """The ``filename`` parameter as sent, an empty string when there is none.
+        RFC 7578 4.2 says the directory part must not be used: ``base_name`` strips it."""
+        mt: MediaType = self.disposition()
+        if not mt.ok:
+            return ""
+        return mt.param("filename")
+
+    def base_name(self) -> str:
+        """``file_name`` without any directory part (both ``/`` and ``\\\\`` separate)."""
+        n: str = self.file_name()
+        cut: int = max(n.rfind("/"), n.rfind("\\"))
+        if cut >= 0:
+            n = n[cut + 1:]
+        return n
+
+    def content_type(self) -> str:
+        return self.headers.get("Content-Type")
+
+    def copy_headers(self) -> MultipartPart:
+        """A copy of this part description (headers and index)."""
+        c: MultipartPart = MultipartPart(self.index)
+        c.headers = self.headers.copy()
+        return c
+
+
+class MultipartEvent:
+    """One thing the parser found. ``part`` is set for MP_PART, ``data`` for MP_DATA,
+    ``error`` for MP_ERROR."""
+
+    kind: int
+    part: MultipartPart
+    data: list[int]
+    error: str
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.part = MultipartPart(0)
+        self.data = []
+        self.error = ""
+
+
+def boundary_of(content_type: str) -> str:
+    """The boundary of a ``multipart/*`` ``Content-Type`` value, or an empty string
+    when the type is not multipart or has no usable boundary."""
+    mt: MediaType = parse_media_type(content_type)
+    if not mt.ok or mt.type != "multipart":
+        return ""
+    return mt.param("boundary")
+
+
+class MultipartParser:
+    """Streaming multipart reader. ``feed`` bytes, then call ``next`` until it
+    returns MP_NEED_DATA; call ``feed_eof`` when the input ends and drain again."""
+
+    dash: list[int]
+    nl: list[int]
+    nl_dash: list[int]
+    max_parts: int
+    max_header_bytes: int
+    max_headers: int
+    max_line_bytes: int
+    max_chunk: int
+    buf: list[int]
+    pos: int
+    eof: bool
+    state: int
+    parts_read: int
+    cur_total: int
+    no_lead_nl: bool
+    error: str
+    pending: list[MultipartPart]
+    after_data_error: bool
+
+    def __init__(self, boundary: str, limits: MultipartLimits) -> None:
+        self.dash = utf8("--" + boundary)
+        self.nl = [13, 10]
+        self.nl_dash = [13, 10]
+        append_bytes(self.nl_dash, self.dash)
+        self.max_parts = limits.max_parts
+        self.max_header_bytes = limits.max_header_bytes
+        self.max_headers = limits.max_headers
+        self.max_line_bytes = limits.max_line_bytes
+        self.max_chunk = limits.max_chunk
+        self.buf = []
+        self.pos = 0
+        self.eof = False
+        self.state = _ST_PREAMBLE
+        self.parts_read = 0
+        self.cur_total = 0
+        self.no_lead_nl = False
+        self.error = ""
+        self.pending = []
+        self.after_data_error = False
+
+    def feed(self, data: list[int]) -> None:
+        """Hand over more of the body."""
+        if self.pos > 0 and self.pos >= len(self.buf):
+            self.buf = []
+            self.pos = 0
+        elif self.pos > 262144 and self.pos * 2 > len(self.buf):
+            rest: list[int] = self.buf[self.pos:]
+            self.buf = rest
+            self.pos = 0
+        append_bytes(self.buf, data)
+
+    def feed_eof(self) -> None:
+        """The body ended."""
+        self.eof = True
+
+    def done(self) -> bool:
+        return self.state == _ST_DONE
+
+    def failed(self) -> bool:
+        return self.state == _ST_FAILED
+
+    def _fail(self, text: str) -> MultipartEvent:
+        self.state = _ST_FAILED
+        self.error = text
+        ev: MultipartEvent = MultipartEvent(MP_ERROR)
+        ev.error = text
+        return ev
+
+    def _line_end(self, from_pos: int) -> int:
+        """Index of the next LF at or after ``from_pos``, or -1."""
+        i: int = from_pos
+        n: int = len(self.buf)
+        while i < n:
+            if self.buf[i] == 10:
+                return i
+            i += 1
+        return -1
+
+    def _has_prefix(self, at: int, prefix: list[int]) -> bool:
+        """True when ``buf[at:]`` starts with ``prefix``."""
+        n: int = len(prefix)
+        if len(self.buf) - at < n:
+            return False
+        i: int = 0
+        while i < n:
+            if self.buf[at + i] != prefix[i]:
+                return False
+            i += 1
+        return True
+
+    def _skip_lwsp(self, at: int, end: int) -> int:
+        i: int = at
+        while i < end and (self.buf[i] == 32 or self.buf[i] == 9):
+            i += 1
+        return i
+
+    def _rest_is_nl(self, at: int, end: int) -> bool:
+        """``buf[at:end]`` equals the line terminator in use."""
+        n: int = len(self.nl)
+        if end - at != n:
+            return False
+        i: int = 0
+        while i < n:
+            if self.buf[at + i] != self.nl[i]:
+                return False
+            i += 1
+        return True
+
+    def _is_delimiter_line(self, at: int, end: int) -> bool:
+        """Go ``isBoundaryDelimiterLine`` for ``buf[at:end]`` (``end`` is past the LF)."""
+        if end - at < len(self.dash) or not self._has_prefix(at, self.dash):
+            return False
+        r: int = self._skip_lwsp(at + len(self.dash), end)
+        if self.parts_read == 0 and end - r == 1 and self.buf[r] == 10:
+            self.nl = [10]
+            self.nl_dash = [10]
+            append_bytes(self.nl_dash, self.dash)
+        return self._rest_is_nl(r, end)
+
+    def _is_final_line(self, at: int, end: int) -> bool:
+        """Go ``isFinalBoundary``: ``--boundary--`` then white space, then the line end or nothing."""
+        n: int = len(self.dash) + 2
+        if end - at < n or not self._has_prefix(at, self.dash):
+            return False
+        if self.buf[at + n - 2] != 45 or self.buf[at + n - 1] != 45:
+            return False
+        r: int = self._skip_lwsp(at + n, end)
+        return r == end or self._rest_is_nl(r, end)
+
+    def next(self) -> MultipartEvent:
+        """The next event; ``kind`` MP_NEED_DATA means feed more."""
+        while True:
+            ev: MultipartEvent = self._step()
+            if ev.kind != _CONT:
+                return ev
+
+    def _step(self) -> MultipartEvent:
+        st: int = self.state
+        if st == _ST_PREAMBLE:
+            return self._step_preamble()
+        if st == _ST_HEADERS:
+            return self._step_headers()
+        if st == _ST_BODY:
+            return self._step_body()
+        if st == _ST_AFTER:
+            return self._step_after()
+        if st == _ST_FAILED:
+            return self._fail(self.error)
+        return MultipartEvent(MP_DONE)
+
+    def _need(self) -> MultipartEvent:
+        return MultipartEvent(MP_NEED_DATA)
+
+    def _line_or_wait(self) -> int:
+        """Index of the LF of the line at ``pos``; -1 when more data is needed;
+        -2 when the input ended inside the line; -3 when the line is too long."""
+        lf: int = self._line_end(self.pos)
+        if lf < 0:
+            if len(self.buf) - self.pos > self.max_line_bytes:
+                return -3
+            if self.eof:
+                return -2
+            return -1
+        if lf - self.pos + 1 > self.max_line_bytes:
+            return -3
+        return lf
+
+    def _step_preamble(self) -> MultipartEvent:
+        lf: int = self._line_or_wait()
+        if lf == -1:
+            return self._need()
+        if lf == -3:
+            return self._fail("multipart: line too long")
+        if lf == -2:
+            if self._is_final_line(self.pos, len(self.buf)):
+                self.state = _ST_DONE
+                self.pos = len(self.buf)
+                return MultipartEvent(MP_DONE)
+            return self._fail("multipart: NextPart: EOF")
+        end: int = lf + 1
+        if self._is_delimiter_line(self.pos, end):
+            self.pos = end
+            return self._begin_part()
+        if self._is_final_line(self.pos, end):
+            self.state = _ST_DONE
+            self.pos = len(self.buf)
+            return MultipartEvent(MP_DONE)
+        self.pos = end
+        return MultipartEvent(_CONT)
+
+    def _begin_part(self) -> MultipartEvent:
+        if self.parts_read >= self.max_parts:
+            return self._fail("multipart: too many parts")
+        self.parts_read += 1
+        self.state = _ST_HEADERS
+        return MultipartEvent(_CONT)
+
+    def _step_headers(self) -> MultipartEvent:
+        start: int = self.pos
+        n: int = len(self.buf)
+        # the end of the header block: an empty line
+        i: int = start
+        end: int = -1
+        line_start: int = start
+        while i < n:
+            if self.buf[i] == 10:
+                content_len: int = i - line_start
+                if content_len > 0 and self.buf[i - 1] == 13:
+                    content_len -= 1
+                if content_len == 0:
+                    end = i + 1
+                    break
+                line_start = i + 1
+            i += 1
+        if end < 0:
+            if n - start > self.max_header_bytes:
+                return self._fail("multipart: message too large")
+            if self.eof:
+                return self._fail("multipart: unexpected EOF in part headers")
+            return self._need()
+        if end - start > self.max_header_bytes:
+            return self._fail("multipart: message too large")
+        part: MultipartPart = MultipartPart(self.parts_read - 1)
+        err: str = self._parse_header_block(start, end, part.headers)
+        if err != "":
+            return self._fail(err)
+        self.pos = end
+        self.state = _ST_BODY
+        self.cur_total = 0
+        self.no_lead_nl = False
+        ev: MultipartEvent = MultipartEvent(MP_PART)
+        ev.part = part
+        return ev
+
+    def _parse_header_block(self, start: int, end: int, out: Headers) -> str:
+        """Parse header lines of ``buf[start:end]`` into ``out``; returns an error
+        text or an empty string. Folded lines are joined with one space."""
+        p: int = start
+        count: int = 0
+        name: str = ""
+        value: str = ""
+        have: bool = False
+        first: bool = True
+        while p < end:
+            lf: int = self._line_end(p)
+            ce: int = lf
+            if ce > p and self.buf[ce - 1] == 13:
+                ce -= 1
+            if ce == p:
+                break
+            c0: int = self.buf[p]
+            if c0 == 32 or c0 == 9:
+                if first:
+                    return "malformed MIME header initial line"
+                q: int = p
+                while q < ce and (self.buf[q] == 32 or self.buf[q] == 9):
+                    q += 1
+                value = trim_ows(value + " " + decode(self.buf, q, ce))
+                p = lf + 1
+                continue
+            if have:
+                out.add(name, value)
+            first = False
+            have = False
+            colon: int = p
+            while colon < ce and self.buf[colon] != 58:
+                colon += 1
+            if colon >= ce or colon == p:
+                return "malformed MIME header line"
+            name = decode(self.buf, p, colon)
+            if not is_token(name):
+                return "malformed MIME header line"
+            q2: int = colon + 1
+            while q2 < ce and (self.buf[q2] == 32 or self.buf[q2] == 9):
+                q2 += 1
+            k: int = q2
+            while k < ce:
+                b: int = self.buf[k]
+                if b == 127 or (b < 32 and b != 9):
+                    return "malformed MIME header line"
+                k += 1
+            ve: int = ce
+            while ve > q2 and (self.buf[ve - 1] == 32 or self.buf[ve - 1] == 9):
+                ve -= 1
+            value = decode(self.buf, q2, ve)
+            have = True
+            count += 1
+            if count > self.max_headers:
+                return "multipart: message too large"
+            p = lf + 1
+        if have:
+            out.add(name, value)
+        return ""
+
+    def _match_after(self, at: int, plen: int) -> int:
+        """Go ``matchAfterPrefix`` for a delimiter of ``plen`` bytes at ``at``:
+        +1 a boundary, -1 not a boundary, 0 more data is needed."""
+        n: int = len(self.buf)
+        if n - at == plen:
+            if self.eof:
+                return 1
+            return 0
+        c: int = self.buf[at + plen]
+        if c == 32 or c == 9 or c == 13 or c == 10:
+            return 1
+        if c == 45:
+            if n - at == plen + 1:
+                if self.eof:
+                    return -1
+                return 0
+            if self.buf[at + plen + 1] == 45:
+                return 1
+        return -1
+
+    def _step_body(self) -> MultipartEvent:
+        p: int = self.pos
+        n: int = len(self.buf)
+        found: int = 0
+        take: int = 0
+        eof_in_body: bool = False
+        decided: bool = False
+        if self.cur_total == 0:
+            dl: int = len(self.dash)
+            if self._has_prefix(p, self.dash):
+                m0: int = self._match_after(p, dl)
+                if m0 == -1:
+                    take = dl
+                    decided = True
+                elif m0 == 0:
+                    return self._need()
+                else:
+                    found = 1
+                    self.no_lead_nl = True
+                    take = 0
+                    decided = True
+            elif n - p < dl and n - p > 0:
+                # the buffer is a prefix of the boundary: wait, unless the input ended
+                partial: bool = True
+                j0: int = 0
+                while j0 < n - p:
+                    if self.buf[p + j0] != self.dash[j0]:
+                        partial = False
+                        break
+                    j0 += 1
+                if partial:
+                    if self.eof:
+                        eof_in_body = True
+                        take = n - p
+                        decided = True
+                    else:
+                        return self._need()
+            elif n - p == 0:
+                if self.eof:
+                    return self._fail("multipart: unexpected EOF")
+                return self._need()
+        if not decided:
+            nd: list[int] = self.nl_dash
+            ndl: int = len(nd)
+            first_byte: int = nd[0]
+            i: int = p
+            hit: int = -1
+            while i < n:
+                if self.buf[i] == first_byte and self._has_prefix(i, nd):
+                    hit = i
+                    break
+                i += 1
+            if hit >= 0:
+                m: int = self._match_after(hit, ndl)
+                if m == -1:
+                    take = hit - p + ndl
+                elif m == 1:
+                    take = hit - p
+                    found = 1
+                else:
+                    take = hit - p
+            elif self.eof:
+                take = n - p
+                eof_in_body = True
+            else:
+                # a partial delimiter at the end of the buffer is held back
+                take = n - p
+                j: int = n - 1
+                limit: int = n - ndl
+                if limit < p:
+                    limit = p
+                while j >= limit:
+                    if self.buf[j] == first_byte:
+                        k: int = 0
+                        ok: bool = True
+                        while j + k < n:
+                            if self.buf[j + k] != nd[k]:
+                                ok = False
+                                break
+                            k += 1
+                        if ok:
+                            take = j - p
+                            break
+                    j -= 1
+        if take > 0:
+            cut: int = take
+            if cut > self.max_chunk:
+                cut = self.max_chunk
+                found = 0
+                eof_in_body = False
+            ev: MultipartEvent = MultipartEvent(MP_DATA)
+            ev.data = self.buf[p:p + cut]
+            self.pos = p + cut
+            self.cur_total += cut
+            if cut == take and found == 0 and eof_in_body:
+                self.after_data_error = True
+            return ev
+        if eof_in_body:
+            return self._fail("multipart: NextPart: unexpected EOF")
+        if self.after_data_error:
+            return self._fail("multipart: NextPart: unexpected EOF")
+        if found == 1:
+            self.state = _ST_AFTER
+            return MultipartEvent(MP_PART_END)
+        return self._need()
+
+    def _step_after(self) -> MultipartEvent:
+        if not self.no_lead_nl:
+            nlen: int = len(self.nl)
+            self.pos += nlen
+            self.no_lead_nl = True
+        lf: int = self._line_or_wait()
+        if lf == -1:
+            return self._need()
+        if lf == -3:
+            return self._fail("multipart: line too long")
+        if lf == -2:
+            if self._is_final_line(self.pos, len(self.buf)):
+                self.state = _ST_DONE
+                self.pos = len(self.buf)
+                return MultipartEvent(MP_DONE)
+            return self._fail("multipart: NextPart: EOF")
+        end: int = lf + 1
+        if self._is_delimiter_line(self.pos, end):
+            self.pos = end
+            return self._begin_part()
+        if self._is_final_line(self.pos, end):
+            self.state = _ST_DONE
+            self.pos = len(self.buf)
+            return MultipartEvent(MP_DONE)
+        return self._fail("multipart: expecting a new Part")
+
+
+class FormPart:
+    """One part of a form read into memory by ``parse_form``."""
+
+    headers: Headers
+    name: str
+    filename: str
+    content_type: str
+    data: list[int]
+
+    def __init__(self) -> None:
+        self.headers = Headers()
+        self.name = ""
+        self.filename = ""
+        self.content_type = ""
+        self.data = []
+
+
+class FormResult:
+    """``ok`` with ``parts``, or ``error`` text (``too_large`` when ``max_bytes`` was exceeded)."""
+
+    ok: bool
+    error: str
+    too_large: bool
+    parts: list[FormPart]
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.error = ""
+        self.too_large = False
+        self.parts = []
+
+
+def parse_form(body: list[int], boundary: str, limits: MultipartLimits, max_bytes: int) -> FormResult:
+    """Read a whole multipart body that is already in memory (small uploads).
+    Large uploads should drive ``MultipartParser`` and send ``MP_DATA`` to a file."""
+    res: FormResult = FormResult()
+    parser: MultipartParser = MultipartParser(boundary, limits)
+    pos: int = 0
+    n: int = len(body)
+    total: int = 0
+    while True:
+        if pos < n:
+            end: int = pos + 65536
+            if end > n:
+                end = n
+            piece: list[int] = body[pos:end]
+            parser.feed(piece)
+            pos = end
+        else:
+            parser.feed_eof()
+        while True:
+            ev: MultipartEvent = parser.next()
+            if ev.kind == MP_NEED_DATA:
+                break
+            if ev.kind == MP_ERROR:
+                res.error = ev.error
+                return res
+            if ev.kind == MP_DONE:
+                res.ok = True
+                return res
+            if ev.kind == MP_PART:
+                fp: FormPart = FormPart()
+                fp.headers = ev.part.headers.copy()
+                fp.name = ev.part.form_name()
+                fp.filename = ev.part.file_name()
+                fp.content_type = ev.part.content_type()
+                res.parts.append(fp)
+            elif ev.kind == MP_DATA:
+                total += len(ev.data)
+                if total > max_bytes:
+                    res.error = "multipart: form too large"
+                    res.too_large = True
+                    return res
+                append_bytes(res.parts[len(res.parts) - 1].data, ev.data)
+        if parser.eof:
+            res.error = "multipart: NextPart: unexpected EOF"
+            return res
+
+
+_BOUNDARY_PUNCT: str = "'()+_,-./:=? "
+
+
+def valid_boundary(b: str) -> bool:
+    """Go ``Writer.SetBoundary`` rules: 1 to 70 characters of letters, digits and
+    ``'()+_,-./:=? ``, not ending in a space."""
+    n: int = len(b)
+    if n < 1 or n > 70:
+        return False
+    i: int = 0
+    while i < n:
+        ch: str = b[i]
+        c: int = ord(ch)
+        ok: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or _BOUNDARY_PUNCT.find(ch) >= 0
+        if not ok:
+            return False
+        if i == n - 1 and ch == " ":
+            return False
+        i += 1
+    return True
+
+
+def escape_quotes(text: str) -> str:
+    """``\\`` and ``"`` get a backslash (Go ``multipart.escapeQuotes``)."""
+    return text.replace("\\", "\\\\").replace("\"", "\\\"")
+
+
+class MultipartWriter:
+    """Writes a multipart body piece by piece (Go ``multipart.Writer``).
+
+    Each method returns the bytes to send next. A part is: ``form_field`` (whole)
+    or ``form_file_head`` followed by the file bytes (sent by the caller), and
+    ``finish`` at the end. ``part_head(headers)`` starts a part with any headers.
+    """
+
+    boundary: str
+    started: bool
+
+    def __init__(self, boundary: str) -> None:
+        self.boundary = boundary
+        self.started = False
+
+    def content_type(self, subtype: str = "form-data") -> str:
+        """The ``Content-Type`` value; the boundary is quoted when it needs it."""
+        b: str = self.boundary
+        needs: bool = False
+        for ch in "()<>@,;:\\\"/[]?= ":
+            if b.find(ch) >= 0:
+                needs = True
+        if needs:
+            b = "\"" + b + "\""
+        return "multipart/" + subtype + "; boundary=" + b
+
+    def part_head(self, headers: Headers) -> list[int]:
+        """The delimiter and the header block of a new part (headers sorted by name)."""
+        text: str = ""
+        if self.started:
+            text = "\r\n--" + self.boundary + "\r\n"
+        else:
+            text = "--" + self.boundary + "\r\n"
+        self.started = True
+        names: list[str] = []
+        i: int = 0
+        while i < len(headers.names):
+            nm: str = headers.names[i]
+            if nm not in names:
+                names.append(nm)
+            i += 1
+        sorted_names: list[str] = _sorted(names)
+        for nm2 in sorted_names:
+            vals: list[str] = headers.get_all(nm2)
+            for v in vals:
+                text = text + nm2 + ": " + v + "\r\n"
+        text = text + "\r\n"
+        return utf8(text)
+
+    def form_field_head(self, name: str) -> list[int]:
+        h: Headers = Headers()
+        h.add("Content-Disposition", "form-data; name=\"" + escape_quotes(name) + "\"")
+        return self.part_head(h)
+
+    def form_field(self, name: str, value: list[int]) -> list[int]:
+        """A whole text field: head and value."""
+        out: list[int] = self.form_field_head(name)
+        append_bytes(out, value)
+        return out
+
+    def form_file_head(self, name: str, filename: str, content_type: str = "application/octet-stream") -> list[int]:
+        h: Headers = Headers()
+        h.add("Content-Disposition", "form-data; name=\"" + escape_quotes(name) + "\"; filename=\"" + escape_quotes(filename) + "\"")
+        h.add("Content-Type", content_type)
+        return self.part_head(h)
+
+    def finish(self) -> list[int]:
+        """The closing delimiter (``\\r\\n--boundary--\\r\\n``)."""
+        return utf8("\r\n--" + self.boundary + "--\r\n")
+
+
+def _sorted(items: list[str]) -> list[str]:
+    """Insertion sort of strings by code point (header names are few)."""
+    out: list[str] = []
+    for it in items:
+        at: int = len(out)
+        j: int = 0
+        while j < len(out):
+            if it < out[j]:
+                at = j
+                break
+            j += 1
+        out.append(it)
+        k: int = len(out) - 1
+        while k > at:
+            tmp: str = out[k - 1]
+            out[k - 1] = out[k]
+            out[k] = tmp
+            k -= 1
+    return out
+
+
+def sorted_names(items: list[str]) -> list[str]:
+    """Names in code point order (the order ``MultipartWriter`` writes headers in)."""
+    return _sorted(items)

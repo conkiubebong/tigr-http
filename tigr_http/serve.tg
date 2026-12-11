@@ -1,0 +1,586 @@
+"""Serving content with ranges and conditional requests, without any I/O.
+
+``plan_content`` is Go's ``http.ServeContent`` as a pure decision: given the
+request and a description of the content (size, modification time, ETag, media
+type) it returns a ``ServePlan``: the status (200, 206, 304, 412 or 416), the
+response headers, and the list of byte ranges to send. ``BodyCursor`` walks the
+plan in bounded pieces, so a file of any size goes out without ever being held
+in memory; the caller reads each requested range from a file, a buffer or
+anything else that can seek.
+
+Rules (RFC 9110 sections 13 and 14, as implemented by Go ``net/http``): ``If-Match``,
+``If-Unmodified-Since``, ``If-None-Match``, ``If-Modified-Since`` in the order of
+RFC 9110 13.2.2; ``Range`` with one or several ranges (``multipart/byteranges``
+when several), suffix ranges, ``If-Range`` by ETag or date; an unsatisfiable
+range gives 416 with ``Content-Range: bytes */size``; ranges that together are
+longer than the content are ignored.
+"""
+
+from tigr_http.headers import Headers
+from tigr_http.message import Request, Response
+from tigr_http.httpdate import format_http_date, parse_http_date
+from tigr_http._bytes import ascii_lower, trim_ows, utf8, append_bytes
+
+COND_NONE: int = 0
+COND_TRUE: int = 1
+COND_FALSE: int = 2
+
+SEG_LITERAL: int = 1
+SEG_CONTENT: int = 2
+
+HEX: str = "0123456789abcdef"
+
+
+class ContentInfo:
+    """What is known about the content to serve.
+
+    ``size`` in bytes (must be known: a negative size sends no ranges),
+    ``modtime`` Unix seconds (0 = unknown), ``etag`` with its quotes (``"abc"`` or
+    ``W/"abc"``, empty = none), ``content_type`` (empty = ``application/octet-stream``).
+    ``encoded`` is true when a ``Content-Encoding`` is set by the caller: the
+    ``Content-Length`` header is then not written (as Go does).
+    """
+
+    size: int
+    modtime: int
+    etag: str
+    content_type: str
+    encoded: bool
+
+    def __init__(self, size: int, modtime: int = 0, etag: str = "", content_type: str = "") -> None:
+        self.size = size
+        self.modtime = modtime
+        self.etag = etag
+        self.content_type = content_type
+        self.encoded = False
+
+
+class ServePlan:
+    """The outcome of ``plan_content``.
+
+    ``status`` and ``headers`` form the response head. ``body`` holds a short
+    literal body (416 text), ``segments`` describe the rest: segment ``i`` is
+    ``seg_kind[i]`` = SEG_LITERAL (bytes ``lit[seg_a[i]:seg_b[i]]``) or SEG_CONTENT
+    (``seg_b[i]`` bytes of the content starting at offset ``seg_a[i]``).
+    ``send_size`` is the total body length; it is also the ``Content-Length``
+    unless the content is encoded. ``head_only`` is true for HEAD requests: send
+    the head and no body.
+    """
+
+    status: int
+    headers: Headers
+    body: list[int]
+    send_size: int
+    head_only: bool
+    multipart: bool
+    boundary: str
+    lit: list[int]
+    seg_kind: list[int]
+    seg_a: list[int]
+    seg_b: list[int]
+
+    def __init__(self) -> None:
+        self.status = 200
+        self.headers = Headers()
+        self.body = []
+        self.send_size = 0
+        self.head_only = False
+        self.multipart = False
+        self.boundary = ""
+        self.lit = []
+        self.seg_kind = []
+        self.seg_a = []
+        self.seg_b = []
+
+    def add_literal(self, data: list[int]) -> None:
+        a: int = len(self.lit)
+        append_bytes(self.lit, data)
+        self.seg_kind.append(SEG_LITERAL)
+        self.seg_a.append(a)
+        self.seg_b.append(len(self.lit))
+
+    def add_content(self, offset: int, length: int) -> None:
+        self.seg_kind.append(SEG_CONTENT)
+        self.seg_a.append(offset)
+        self.seg_b.append(length)
+
+    def to_response(self) -> Response:
+        """A ``Response`` with the planned status and headers; its body is the
+        literal body only (use ``BodyCursor`` for the content itself)."""
+        r: Response = Response(self.status)
+        r.headers = self.headers.copy()
+        r.body = self.body[0:len(self.body)]
+        return r
+
+
+class BodyCursor:
+    """Walks the segments of a ``ServePlan`` in pieces of at most ``max_bytes``.
+
+    ``advance(max_bytes)`` returns 0 when the body is finished, SEG_LITERAL
+    (the bytes are in ``data``) or SEG_CONTENT (read ``count`` bytes of the
+    content at ``offset`` and send them). The cursor assumes that what it
+    handed out was sent. ``sent`` counts the bytes handed out so far.
+    """
+
+    seg: int
+    at: int
+    sent: int
+    kind: int
+    data: list[int]
+    offset: int
+    count: int
+
+    def __init__(self) -> None:
+        self.seg = 0
+        self.at = 0
+        self.sent = 0
+        self.kind = 0
+        self.data = []
+        self.offset = 0
+        self.count = 0
+
+    def advance(self, plan: ServePlan, max_bytes: int) -> int:
+        self.kind = 0
+        self.data = []
+        self.count = 0
+        if plan.head_only:
+            return 0
+        while self.seg < len(plan.seg_kind):
+            k: int = plan.seg_kind[self.seg]
+            if k == SEG_LITERAL:
+                total: int = plan.seg_b[self.seg] - plan.seg_a[self.seg]
+                left: int = total - self.at
+                if left <= 0:
+                    self.seg += 1
+                    self.at = 0
+                    continue
+                n: int = left
+                if n > max_bytes:
+                    n = max_bytes
+                base: int = plan.seg_a[self.seg] + self.at
+                self.data = plan.lit[base:base + n]
+                self.at += n
+                self.sent += n
+                self.kind = SEG_LITERAL
+                return SEG_LITERAL
+            total2: int = plan.seg_b[self.seg]
+            left2: int = total2 - self.at
+            if left2 <= 0:
+                self.seg += 1
+                self.at = 0
+                continue
+            n2: int = left2
+            if n2 > max_bytes:
+                n2 = max_bytes
+            self.offset = plan.seg_a[self.seg] + self.at
+            self.count = n2
+            self.at += n2
+            self.sent += n2
+            self.kind = SEG_CONTENT
+            return SEG_CONTENT
+        return 0
+
+
+def scan_etag(text: str) -> list[str]:
+    """``[etag, rest]`` for the entity tag at the start of ``text`` (after
+    trimming white space), or ``["", ""]`` (RFC 9110 8.8.3, Go ``scanETag``)."""
+    s: str = trim_ows(text)
+    start: int = 0
+    if s.startswith("W/"):
+        start = 2
+    out: list[str] = ["", ""]
+    if len(s) - start < 2 or s[start] != "\"":
+        return out
+    i: int = start + 1
+    while i < len(s):
+        c: int = ord(s[i])
+        if c == 0x21 or (c >= 0x23 and c <= 0x7E) or c >= 0x80:
+            i += 1
+            continue
+        if c == 34:
+            out[0] = s[0:i + 1]
+            out[1] = s[i + 1:]
+            return out
+        return out
+    return out
+
+
+def etag_strong_match(a: str, b: str) -> bool:
+    return a == b and a != "" and a[0] == "\""
+
+
+def etag_weak_match(a: str, b: str) -> bool:
+    x: str = a
+    y: str = b
+    if x.startswith("W/"):
+        x = x[2:]
+    if y.startswith("W/"):
+        y = y[2:]
+    return x == y
+
+
+def _is_zero_time(t: int) -> bool:
+    return t <= 0
+
+
+def _check_if_match(req: Request, etag: str) -> int:
+    im: str = req.headers.get("If-Match")
+    if im == "":
+        return COND_NONE
+    while True:
+        im = trim_ows(im)
+        if len(im) == 0:
+            break
+        if im[0] == ",":
+            im = im[1:]
+            continue
+        if im[0] == "*":
+            return COND_TRUE
+        sc: list[str] = scan_etag(im)
+        if sc[0] == "":
+            break
+        if etag_strong_match(sc[0], etag):
+            return COND_TRUE
+        im = sc[1]
+    return COND_FALSE
+
+
+def _check_if_unmodified_since(req: Request, modtime: int) -> int:
+    ius: str = req.headers.get("If-Unmodified-Since")
+    if ius == "" or _is_zero_time(modtime):
+        return COND_NONE
+    t: int = parse_http_date(ius)
+    if t < 0:
+        return COND_NONE
+    if modtime <= t:
+        return COND_TRUE
+    return COND_FALSE
+
+
+def _check_if_none_match(req: Request, etag: str) -> int:
+    inm: str = req.headers.get("If-None-Match")
+    if inm == "":
+        return COND_NONE
+    buf: str = inm
+    while True:
+        buf = trim_ows(buf)
+        if len(buf) == 0:
+            break
+        if buf[0] == ",":
+            buf = buf[1:]
+            continue
+        if buf[0] == "*":
+            return COND_FALSE
+        sc: list[str] = scan_etag(buf)
+        if sc[0] == "":
+            break
+        if etag_weak_match(sc[0], etag):
+            return COND_FALSE
+        buf = sc[1]
+    return COND_TRUE
+
+
+def _check_if_modified_since(req: Request, modtime: int) -> int:
+    if req.method != "GET" and req.method != "HEAD":
+        return COND_NONE
+    ims: str = req.headers.get("If-Modified-Since")
+    if ims == "" or _is_zero_time(modtime):
+        return COND_NONE
+    t: int = parse_http_date(ims)
+    if t < 0:
+        return COND_NONE
+    if modtime <= t:
+        return COND_FALSE
+    return COND_TRUE
+
+
+def _check_if_range(req: Request, etag: str, modtime: int) -> int:
+    if req.method != "GET" and req.method != "HEAD":
+        return COND_NONE
+    ir: str = req.headers.get("If-Range")
+    if ir == "":
+        return COND_NONE
+    sc: list[str] = scan_etag(ir)
+    if sc[0] != "":
+        if etag_strong_match(sc[0], etag):
+            return COND_TRUE
+        return COND_FALSE
+    if _is_zero_time(modtime):
+        return COND_FALSE
+    t: int = parse_http_date(ir)
+    if t < 0:
+        return COND_FALSE
+    if t == modtime:
+        return COND_TRUE
+    return COND_FALSE
+
+
+def parse_int64(text: str) -> int:
+    """Decimal integer with an optional sign as Go ``strconv.ParseInt(s, 10, 64)``;
+    ``-9223372036854775808`` is returned for any error (never a valid range value)."""
+    bad: int = -9223372036854775807 - 1
+    n: int = len(text)
+    if n == 0:
+        return bad
+    i: int = 0
+    neg: bool = False
+    if text[0] == "+" or text[0] == "-":
+        neg = text[0] == "-"
+        i = 1
+        if n == 1:
+            return bad
+    v: int = 0
+    while i < n:
+        c: str = text[i]
+        if c < "0" or c > "9":
+            return bad
+        d: int = ord(c) - 48
+        if v > (9223372036854775807 - d) // 10:
+            return bad
+        v = v * 10 + d
+        i += 1
+    if neg:
+        return -v
+    return v
+
+
+class ParsedRanges:
+    """Result of ``parse_range``: ``ok`` false means the header is malformed
+    (416 ``invalid range``); ``no_overlap`` means no range touches the content
+    (416 with ``Content-Range: bytes */size``)."""
+
+    ok: bool
+    no_overlap: bool
+    starts: list[int]
+    lengths: list[int]
+
+    def __init__(self) -> None:
+        self.ok = True
+        self.no_overlap = False
+        self.starts = []
+        self.lengths = []
+
+
+def parse_range(header: str, size: int) -> ParsedRanges:
+    """Go ``parseRange``: ``bytes=a-b,c-,-n`` against a content of ``size`` bytes."""
+    r: ParsedRanges = ParsedRanges()
+    bad: int = -9223372036854775807 - 1
+    if header == "":
+        return r
+    if not header.startswith("bytes="):
+        r.ok = False
+        return r
+    items: list[str] = header[6:].split(",")
+    no_overlap: bool = False
+    for item in items:
+        ra: str = trim_ows(item)
+        if ra == "":
+            continue
+        dash: int = ra.find("-")
+        if dash < 0:
+            r.ok = False
+            return r
+        start: str = trim_ows(ra[0:dash])
+        end: str = trim_ows(ra[dash + 1:])
+        rs: int = 0
+        rl: int = 0
+        if start == "":
+            if end == "" or end[0] == "-":
+                r.ok = False
+                return r
+            i: int = parse_int64(end)
+            if i == bad or i < 0:
+                r.ok = False
+                return r
+            if i > size:
+                i = size
+            rs = size - i
+            rl = size - rs
+        else:
+            i2: int = parse_int64(start)
+            if i2 == bad or i2 < 0:
+                r.ok = False
+                return r
+            if i2 >= size:
+                no_overlap = True
+                continue
+            rs = i2
+            if end == "":
+                rl = size - rs
+            else:
+                i3: int = parse_int64(end)
+                if i3 == bad or rs > i3:
+                    r.ok = False
+                    return r
+                if i3 >= size:
+                    i3 = size - 1
+                rl = i3 - rs + 1
+        r.starts.append(rs)
+        r.lengths.append(rl)
+    if no_overlap and len(r.starts) == 0:
+        r.no_overlap = True
+    return r
+
+
+def content_range(start: int, length: int, size: int) -> str:
+    return "bytes " + str(start) + "-" + str(start + length - 1) + "/" + str(size)
+
+
+def make_boundary(seed: int) -> str:
+    """A 60 character hexadecimal boundary from an integer seed (a counter or a
+    clock reading). Boundaries need only be unlikely to occur in the content, not
+    secret; pass different seeds for different responses."""
+    out: list[str] = []
+    x: int = seed * 6364136223846793005 + 1442695040888963407
+    i: int = 0
+    while i < 60:
+        x = x * 6364136223846793005 + 1442695040888963407
+        out.append(HEX[(x >> 33) & 15])
+        i += 1
+    return "".join(out)
+
+
+def _error_plan(status: int, text: str) -> ServePlan:
+    """Go ``serveError``: a plain text error that carries none of the validators."""
+    p: ServePlan = ServePlan()
+    p.status = status
+    p.headers.add("Content-Type", "text/plain; charset=utf-8")
+    p.headers.add("X-Content-Type-Options", "nosniff")
+    p.body = utf8(text + "\n")
+    p.send_size = len(p.body)
+    return p
+
+
+def plan_content(req: Request, info: ContentInfo, boundary: str = "") -> ServePlan:
+    """Decide how to answer ``req`` for the content ``info`` (Go ``serveContent``).
+
+    ``boundary`` is used when several ranges are requested (see ``make_boundary``).
+    The plan's headers contain ``Last-Modified``, ``ETag``, ``Content-Type``,
+    ``Accept-Ranges`` and ``Content-Length`` as Go sets them; the caller may add
+    others (``Cache-Control``) before sending.
+    """
+    p: ServePlan = ServePlan()
+    p.head_only = req.method == "HEAD"
+    mod: int = info.modtime
+    if not _is_zero_time(mod):
+        p.headers.set("Last-Modified", format_http_date(mod))
+    if info.etag != "":
+        p.headers.set("ETag", info.etag)
+    # preconditions (RFC 9110 13.2.2)
+    ch: int = _check_if_match(req, info.etag)
+    if ch == COND_NONE:
+        ch = _check_if_unmodified_since(req, mod)
+    if ch == COND_FALSE:
+        q: ServePlan = ServePlan()
+        q.status = 412
+        q.head_only = True
+        q.headers = p.headers.copy()
+        if info.content_type != "":
+            q.headers.set("Content-Type", info.content_type)
+        return q
+    inm: int = _check_if_none_match(req, info.etag)
+    done304: bool = False
+    if inm == COND_FALSE:
+        if req.method == "GET" or req.method == "HEAD":
+            done304 = True
+        else:
+            q2: ServePlan = ServePlan()
+            q2.status = 412
+            q2.head_only = True
+            q2.headers = p.headers.copy()
+            if info.content_type != "":
+                q2.headers.set("Content-Type", info.content_type)
+            return q2
+    elif inm == COND_NONE:
+        if _check_if_modified_since(req, mod) == COND_FALSE:
+            done304 = True
+    if done304:
+        p.status = 304
+        p.headers.remove("Content-Type")
+        p.headers.remove("Content-Length")
+        p.headers.remove("Content-Encoding")
+        if p.headers.has("ETag"):
+            p.headers.remove("Last-Modified")
+        p.head_only = True
+        return p
+    range_req: str = req.headers.get("Range")
+    if range_req != "" and _check_if_range(req, info.etag, mod) == COND_FALSE:
+        range_req = ""
+    ctype: str = info.content_type
+    if ctype == "":
+        ctype = "application/octet-stream"
+    p.headers.set("Content-Type", ctype)
+    size: int = info.size
+    send_size: int = size
+    if size >= 0:
+        pr: ParsedRanges = parse_range(range_req, size)
+        if not pr.ok:
+            e1: ServePlan = _error_plan(416, "invalid range")
+            e1.head_only = p.head_only
+            return e1
+        if pr.no_overlap and size == 0:
+            pr = ParsedRanges()
+        if pr.no_overlap:
+            e2: ServePlan = _error_plan(416, "invalid range: failed to overlap")
+            e2.headers.set("Content-Range", "bytes */" + str(size))
+            e2.head_only = p.head_only
+            return e2
+        total: int = 0
+        k: int = 0
+        while k < len(pr.lengths):
+            total += pr.lengths[k]
+            k += 1
+        if total > size:
+            pr.starts = []
+            pr.lengths = []
+        if len(pr.starts) == 1:
+            send_size = pr.lengths[0]
+            p.status = 206
+            p.headers.set("Content-Range", content_range(pr.starts[0], pr.lengths[0], size))
+            p.add_content(pr.starts[0], pr.lengths[0])
+        elif len(pr.starts) > 1:
+            p.status = 206
+            p.multipart = True
+            p.boundary = boundary
+            if p.boundary == "":
+                p.boundary = make_boundary(size)
+            p.headers.set("Content-Type", "multipart/byteranges; boundary=" + p.boundary)
+            send_size = 0
+            j: int = 0
+            while j < len(pr.starts):
+                lead: str = ""
+                if j > 0:
+                    lead = "\r\n"
+                head_text: str = lead + "--" + p.boundary + "\r\nContent-Range: " + content_range(pr.starts[j], pr.lengths[j], size) + "\r\nContent-Type: " + ctype + "\r\n\r\n"
+                hb: list[int] = utf8(head_text)
+                p.add_literal(hb)
+                p.add_content(pr.starts[j], pr.lengths[j])
+                send_size += len(hb) + pr.lengths[j]
+                j += 1
+            tail: list[int] = utf8("\r\n--" + p.boundary + "--\r\n")
+            p.add_literal(tail)
+            send_size += len(tail)
+        else:
+            p.add_content(0, size)
+        p.headers.set("Accept-Ranges", "bytes")
+        if not info.encoded:
+            p.headers.set("Content-Length", str(send_size))
+    p.send_size = send_size
+    return p
+
+
+def _hex(n: int) -> str:
+    if n == 0:
+        return "0"
+    out: str = ""
+    v: int = n
+    while v > 0:
+        out = HEX[v & 15] + out
+        v = v >> 4
+    return out
+
+
+def etag_for(size: int, modtime: int) -> str:
+    """A strong validator from the size and modification time: ``"<mtime hex>-<size hex>"``
+    (the scheme of nginx). Change the file and either number changes."""
+    return "\"" + _hex(modtime) + "-" + _hex(size) + "\""

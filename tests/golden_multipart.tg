@@ -1,0 +1,216 @@
+"""Golden test of tigr_http.multipart against Go mime/multipart (tests/golden/multipart), plus
+the writer and chunking checks."""
+
+import fs
+import sys
+from tigr_http.multipart import MultipartParser, MultipartLimits, MultipartEvent, MultipartPart, MultipartWriter, MP_NEED_DATA, MP_PART, MP_DATA, MP_PART_END, MP_DONE, MP_ERROR, boundary_of, valid_boundary, sorted_names
+from tigr_http.headers import Headers, canonical_key
+from tigr_http._bytes import utf8, decode_all
+
+HEXD: str = "0123456789abcdef"
+failures: int = 0
+checks: int = 0
+
+
+def check(ok: bool, name: str) -> None:
+    global failures
+    global checks
+    checks += 1
+    if not ok:
+        failures += 1
+        print("FAIL " + name)
+
+
+def hex_of(data: list[int]) -> str:
+    out: list[str] = []
+    for b in data:
+        out.append(HEXD[b >> 4] + HEXD[b & 15])
+    return "".join(out)
+
+
+def unhex(text: str) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i + 1 < len(text):
+        out.append(int(text[i:i + 2], 16))
+        i += 2
+    return out
+
+
+def hex_text(text: str) -> str:
+    raw: list[int] = utf8(text)
+    return hex_of(raw)
+
+
+def header_line(h: Headers) -> str:
+    keys: list[str] = []
+    i: int = 0
+    while i < len(h.names):
+        k: str = canonical_key(h.names[i])
+        if k not in keys:
+            keys.append(k)
+        i += 1
+    ordered: list[str] = sorted_names(keys)
+    parts: list[str] = []
+    for k2 in ordered:
+        vals: list[str] = []
+        j: int = 0
+        while j < len(h.names):
+            if canonical_key(h.names[j]) == k2:
+                vals.append(h.values[j])
+            j += 1
+        parts.append(k2 + "=" + "~".join(vals))
+    return "||".join(parts)
+
+
+def part_line(part: MultipartPart, data: list[int]) -> str:
+    return "P\t" + hex_text(part.form_name()) + "\t" + hex_text(part.file_name()) + "\t" + hex_text(part.content_type()) + "\t" + hex_text(header_line(part.headers)) + "\t" + hex_of(data)
+
+
+def run_case(body: list[int], boundary: str, step: int) -> list[str]:
+    """The lines Go prints for the case, produced by the Tigr parser fed ``step`` bytes at a time."""
+    lines: list[str] = []
+    lim: MultipartLimits = MultipartLimits()
+    p: MultipartParser = MultipartParser(boundary, lim)
+    pos: int = 0
+    n: int = len(body)
+    in_part: bool = False
+    cur: list[MultipartPart] = []
+    cur_data: list[int] = []
+    end: str = ""
+    while end == "":
+        if pos < n:
+            e: int = pos + step
+            if step <= 0 or e > n:
+                e = n
+            piece: list[int] = body[pos:e]
+            p.feed(piece)
+            pos = e
+        else:
+            p.feed_eof()
+        while end == "":
+            ev: MultipartEvent = p.next()
+            if ev.kind == MP_NEED_DATA:
+                break
+            if ev.kind == MP_PART:
+                cur.append(ev.part.copy_headers())
+                cur_data = []
+            elif ev.kind == MP_DATA:
+                for b in ev.data:
+                    cur_data.append(b)
+            elif ev.kind == MP_PART_END:
+                lines.append(part_line(cur[0], cur_data))
+                cur = []
+                cur_data = []
+            elif ev.kind == MP_DONE:
+                end = "END"
+            elif ev.kind == MP_ERROR:
+                if len(cur) > 0:
+                    lines.append(part_line(cur[0], cur_data))
+                end = "ERR"
+        if end == "" and p.eof:
+            end = "ERR"
+    lines.append(end)
+    return lines
+
+
+def lines_match(got: list[str], want: list[str], cid: str) -> bool:
+    """Equal lines, with the documented differences: Go ends the stream cleanly when
+    the input stops inside part headers (this parser reports an error), accepts a
+    space before the colon of a header name (this parser rejects it, RFC 9112 5.1),
+    and on a truncated body the bytes handed out before the error may differ by the
+    held back delimiter prefix."""
+    if cid == "trunc_in_headers" or cid == "trunc_in_headers2" or cid == "header_space_before_colon":
+        return len(got) == 1 and got[0] == "ERR"
+    if cid == "trunc_after_delim_nl":
+        return len(got) == 2 and got[1] == "ERR" and got[0] == want[0]
+    if len(got) != len(want):
+        return False
+    k: int = 0
+    while k < len(got):
+        if got[k] != want[k]:
+            if want[len(want) - 1] == "ERR" and k == len(got) - 2 and got[k].startswith("P\t") and want[k].startswith("P\t"):
+                gf: list[str] = got[k].split("\t")
+                wf: list[str] = want[k].split("\t")
+                if len(gf) == 6 and len(wf) == 6 and gf[1] == wf[1] and gf[2] == wf[2] and gf[4] == wf[4] and gf[5].startswith(wf[5]):
+                    k += 1
+                    continue
+            return False
+        k += 1
+    return True
+
+
+def run() -> None:
+    cases_text: str = fs.read_text("tests/golden/multipart/cases.tsv")
+    gold_text: str = fs.read_text("tests/golden/multipart/go.tsv")
+    gold: dict[str, str] = {}
+    gold_lines: list[str] = gold_text.split("\n")
+    cur_id: str = ""
+    for gl in gold_lines:
+        if gl == "":
+            continue
+        if gl.startswith("P\t") or gl == "END" or gl == "ERR":
+            gold[cur_id] = gold[cur_id] + gl + "\n"
+        else:
+            cur_id = gl
+            gold[cur_id] = ""
+    case_lines: list[str] = cases_text.split("\n")
+    steps: list[int] = [0, 1, 2, 5, 17, 4096]
+    for cl in case_lines:
+        if len(cl) < 3:
+            continue
+        f: list[str] = cl.split("\t")
+        cid: str = f[0]
+        body: list[int] = []
+        if len(f) > 2:
+            body = unhex(f[2])
+        want_text: str = gold[cid]
+        want: list[str] = want_text.split("\n")
+        want.pop()
+        for step in steps:
+            got: list[str] = run_case(body, f[1], step)
+            same: bool = lines_match(got, want, cid)
+            if not same:
+                check(False, cid + " step " + str(step) + "\n  got  " + "\n       ".join(got) + "\n  want " + "\n       ".join(want))
+            else:
+                check(True, cid)
+    writer_checks()
+    print("multipart golden: " + str(checks) + " checks, " + str(failures) + " failures")
+    if failures > 0:
+        sys.exit(1)
+
+
+def writer_checks() -> None:
+    w: MultipartWriter = MultipartWriter("BB")
+    out: list[int] = w.form_field("a", utf8("v"))
+    fh: list[int] = w.form_file_head("f", "x\"y\\z.txt", "text/plain")
+    for b in fh:
+        out.append(b)
+    data_bytes: list[int] = utf8("data")
+    for b2 in data_bytes:
+        out.append(b2)
+    tail_bytes: list[int] = w.finish()
+    for b3 in tail_bytes:
+        out.append(b3)
+    want: str = "--BB\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--BB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\\\"y\\\\z.txt\"\r\nContent-Type: text/plain\r\n\r\ndata\r\n--BB--\r\n"
+    check(decode_all(out) == want, "writer output")
+    ct1: str = w.content_type()
+    check(ct1 == "multipart/form-data; boundary=BB", "content type")
+    w2: MultipartWriter = MultipartWriter("a b:c")
+    ct2: str = w2.content_type()
+    check(ct2 == "multipart/form-data; boundary=\"a b:c\"", "quoted boundary")
+    bo1: str = boundary_of("multipart/form-data; boundary=\"a b:c\"")
+    bo2: str = boundary_of("text/plain")
+    check(bo1 == "a b:c", "boundary_of quoted")
+    check(bo2 == "", "boundary_of non multipart")
+    check(valid_boundary("abc") and not valid_boundary("") and not valid_boundary("a ") and not valid_boundary("a\"b"), "valid_boundary")
+    h: Headers = Headers()
+    h.add("X-B", "2")
+    h.add("X-A", "1")
+    h.add("X-B", "3")
+    w3: MultipartWriter = MultipartWriter("Z")
+    ph: list[int] = w3.part_head(h)
+    check(decode_all(ph) == "--Z\r\nX-A: 1\r\nX-B: 2\r\nX-B: 3\r\n\r\n", "part head sorted")
+
+
+run()

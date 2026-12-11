@@ -1,0 +1,127 @@
+c001	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4
+c002	GET	100	784111777	"abc"	text/plain	Range:bytes=0-
+c003	GET	100	784111777	"abc"	text/plain	Range:bytes=-5
+c004	GET	100	784111777	"abc"	text/plain	Range:bytes=-500
+c005	GET	100	784111777	"abc"	text/plain	Range:bytes=5-2
+c006	GET	100	784111777	"abc"	text/plain	Range:bytes=100-110
+c007	GET	100	784111777	"abc"	text/plain	Range:bytes=99-200
+c008	GET	100	784111777	"abc"	text/plain	Range:bytes=0-0,2-2
+c009	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4,10-14,20-24
+c010	GET	100	784111777	"abc"	text/plain	Range:bytes=0-99,0-99
+c011	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4, 10-14 ,
+c012	GET	100	784111777	"abc"	text/plain	Range:bytes=abc
+c013	GET	100	784111777	"abc"	text/plain	Range:bytes=
+c014	GET	100	784111777	"abc"	text/plain	Range:bytes=-
+c015	GET	100	784111777	"abc"	text/plain	Range:bytes=--5
+c016	GET	100	784111777	"abc"	text/plain	Range:bytes=1-2-3
+c017	GET	100	784111777	"abc"	text/plain	Range:items=0-4
+c018	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4,200-300
+c019	GET	100	784111777	"abc"	text/plain	Range:bytes=+1-+3
+c020	GET	100	784111777	"abc"	text/plain	Range:bytes=00-04
+c021	GET	100	784111777	"abc"	text/plain	Range:bytes=-0
+c022	GET	100	784111777	"abc"	text/plain	Range:bytes=0--1
+c023	GET	100	784111777	"abc"	text/plain	Range:bytes= 1 - 3 
+c024	GET	100	784111777	"abc"	text/plain	Range:bytes=50-60,0-9
+c025	GET	100	784111777	"abc"	text/plain	Range:bytes=0-9223372036854775807
+c026	GET	100	784111777	"abc"	text/plain	Range:bytes=99999999999999999999-
+c027	HEAD	100	784111777	"abc"	text/plain	Range:bytes=0-4
+c028	HEAD	100	784111777	"abc"	text/plain	Range:bytes=-3
+c029	GET	0	784111777	"abc"	text/plain	Range:bytes=0-4
+c030	GET	0	784111777	"abc"	text/plain	
+c031	GET	100	0	-	application/octet-stream	Range:bytes=3-6
+c032	GET	100	0	-	-	
+c033	GET	100	784111777	-	-	
+c034	POST	100	784111777	"abc"	text/plain	Range:bytes=0-4
+c035	GET	100	784111777	"abc"	text/plain	If-Match:"abc"
+c036	GET	100	784111777	"abc"	text/plain	If-Match:"xyz"
+c037	GET	100	784111777	"abc"	text/plain	If-Match:*
+c038	GET	100	784111777	"abc"	text/plain	If-Match:W/"abc"
+c039	GET	100	784111777	"abc"	text/plain	If-Match:"xyz", "abc"
+c040	GET	100	784111777	"abc"	text/plain	If-Match:"xyz","w"
+c041	GET	100	784111777	"abc"	text/plain	If-Match:abc
+c042	GET	100	784111777	"abc"	text/plain	If-Match:,,"abc"
+c043	GET	100	784111777	"abc"	text/plain	If-None-Match:"abc"
+c044	GET	100	784111777	"abc"	text/plain	If-None-Match:W/"abc"
+c045	GET	100	784111777	"abc"	text/plain	If-None-Match:"xyz"
+c046	GET	100	784111777	"abc"	text/plain	If-None-Match:*
+c047	GET	100	784111777	"abc"	text/plain	If-None-Match:"x", "abc"
+c048	GET	100	784111777	"abc"	text/plain	If-None-Match:abc
+c049	GET	100	784111777	"abc"	text/plain	If-None-Match:"abc
+c050	GET	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c051	GET	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c052	GET	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:38 GMT
+c053	GET	100	784111777	"abc"	text/plain	If-Unmodified-Since:garbage
+c054	GET	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c055	GET	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c056	GET	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:38 GMT
+c057	GET	100	784111777	"abc"	text/plain	If-Modified-Since:garbage
+c058	GET	100	784111777	"abc"	text/plain	If-Modified-Since:Sunday, 06-Nov-94 08:49:37 GMT
+c059	GET	100	784111777	"abc"	text/plain	If-Modified-Since:Sun Nov  6 08:49:37 1994
+c060	GET	100	784111777	"abc"	text/plain	If-None-Match:"xyz"||If-Modified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c061	GET	100	784111777	"abc"	text/plain	If-None-Match:"abc"||If-Modified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c062	GET	100	784111777	"abc"	text/plain	If-Match:"xyz"||If-None-Match:"abc"
+c063	GET	100	784111777	"abc"	text/plain	If-Match:"abc"||If-Unmodified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c064	HEAD	100	784111777	"abc"	text/plain	If-Match:"abc"
+c065	HEAD	100	784111777	"abc"	text/plain	If-Match:"xyz"
+c066	HEAD	100	784111777	"abc"	text/plain	If-Match:*
+c067	HEAD	100	784111777	"abc"	text/plain	If-Match:W/"abc"
+c068	HEAD	100	784111777	"abc"	text/plain	If-Match:"xyz", "abc"
+c069	HEAD	100	784111777	"abc"	text/plain	If-Match:"xyz","w"
+c070	HEAD	100	784111777	"abc"	text/plain	If-Match:abc
+c071	HEAD	100	784111777	"abc"	text/plain	If-Match:,,"abc"
+c072	HEAD	100	784111777	"abc"	text/plain	If-None-Match:"abc"
+c073	HEAD	100	784111777	"abc"	text/plain	If-None-Match:W/"abc"
+c074	HEAD	100	784111777	"abc"	text/plain	If-None-Match:"xyz"
+c075	HEAD	100	784111777	"abc"	text/plain	If-None-Match:*
+c076	HEAD	100	784111777	"abc"	text/plain	If-None-Match:"x", "abc"
+c077	HEAD	100	784111777	"abc"	text/plain	If-None-Match:abc
+c078	HEAD	100	784111777	"abc"	text/plain	If-None-Match:"abc
+c079	HEAD	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c080	HEAD	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c081	HEAD	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:38 GMT
+c082	HEAD	100	784111777	"abc"	text/plain	If-Unmodified-Since:garbage
+c083	HEAD	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c084	HEAD	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c085	HEAD	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:38 GMT
+c086	HEAD	100	784111777	"abc"	text/plain	If-Modified-Since:garbage
+c087	HEAD	100	784111777	"abc"	text/plain	If-Modified-Since:Sunday, 06-Nov-94 08:49:37 GMT
+c088	HEAD	100	784111777	"abc"	text/plain	If-Modified-Since:Sun Nov  6 08:49:37 1994
+c089	HEAD	100	784111777	"abc"	text/plain	If-None-Match:"xyz"||If-Modified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c090	HEAD	100	784111777	"abc"	text/plain	If-None-Match:"abc"||If-Modified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c091	HEAD	100	784111777	"abc"	text/plain	If-Match:"xyz"||If-None-Match:"abc"
+c092	HEAD	100	784111777	"abc"	text/plain	If-Match:"abc"||If-Unmodified-Since:Sun, 06 Nov 1994 08:49:36 GMT
+c093	POST	100	784111777	"abc"	text/plain	If-Match:"abc"
+c094	POST	100	784111777	"abc"	text/plain	If-Match:W/"abc"
+c095	POST	100	784111777	"abc"	text/plain	If-Match:abc
+c096	POST	100	784111777	"abc"	text/plain	If-None-Match:W/"abc"
+c097	POST	100	784111777	"abc"	text/plain	If-None-Match:"x", "abc"
+c098	POST	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c099	POST	100	784111777	"abc"	text/plain	If-Unmodified-Since:garbage
+c100	POST	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:38 GMT
+c101	POST	100	784111777	"abc"	text/plain	If-Modified-Since:Sun Nov  6 08:49:37 1994
+c102	POST	100	784111777	"abc"	text/plain	If-Match:"xyz"||If-None-Match:"abc"
+c103	PUT	100	784111777	"abc"	text/plain	If-Match:"abc"
+c104	PUT	100	784111777	"abc"	text/plain	If-Match:W/"abc"
+c105	PUT	100	784111777	"abc"	text/plain	If-Match:abc
+c106	PUT	100	784111777	"abc"	text/plain	If-None-Match:W/"abc"
+c107	PUT	100	784111777	"abc"	text/plain	If-None-Match:"x", "abc"
+c108	PUT	100	784111777	"abc"	text/plain	If-Unmodified-Since:Sun, 06 Nov 1994 08:49:37 GMT
+c109	PUT	100	784111777	"abc"	text/plain	If-Unmodified-Since:garbage
+c110	PUT	100	784111777	"abc"	text/plain	If-Modified-Since:Sun, 06 Nov 1994 08:49:38 GMT
+c111	PUT	100	784111777	"abc"	text/plain	If-Modified-Since:Sun Nov  6 08:49:37 1994
+c112	PUT	100	784111777	"abc"	text/plain	If-Match:"xyz"||If-None-Match:"abc"
+c113	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:"abc"
+c114	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:"xyz"
+c115	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:W/"abc"
+c116	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:Sun, 06 Nov 1994 08:49:37 GMT
+c117	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:Sun, 06 Nov 1994 08:49:36 GMT
+c118	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:garbage
+c119	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:Sunday, 06-Nov-94 08:49:37 GMT
+c120	GET	100	0	"abc"	text/plain	Range:bytes=0-4||If-Range:Sun, 06 Nov 1994 08:49:37 GMT
+c121	GET	100	784111777	-	text/plain	Range:bytes=0-4||If-Range:Sun, 06 Nov 1994 08:49:37 GMT
+c122	GET	100	784111777	-	text/plain	Range:bytes=0-4||If-Range:"abc"
+c123	HEAD	100	784111777	"abc"	text/plain	Range:bytes=0-4||If-Range:"abc"
+c124	GET	100	784111777	"abc"	text/plain	Range:bytes=0-4,6-9||If-Range:"abc"||If-None-Match:"zzz"
+c125	GET	3000	784111777	"big"	application/pdf	Range:bytes=100-2999
+c126	GET	3000	784111777	"big"	application/pdf	Range:bytes=0-1,2998-2999,1000-1010
+c127	GET	3000	784111777	"big"	application/pdf	Range:bytes=0-1499,1500-2999

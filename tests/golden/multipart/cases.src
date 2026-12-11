@@ -1,0 +1,66 @@
+# id <TAB> boundary <TAB> body. Escapes in the body: \r \n \t \\ \xHH. A line starting with # is a comment.
+basic	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX\r\nContent-Disposition: form-data; name="b"\r\n\r\nworld\r\n--XX--\r\n
+file	XX	--XX\r\nContent-Disposition: form-data; name="f"; filename="a.bin"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\x01\x02\xff\xfe\r\n\n\r\x80\r\n--XX--\r\n
+preamble_epilogue	XX	this is a preamble\r\nmore\r\n--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--XX--\r\nepilogue text\r\n--XX\r\nignored
+empty_body_crlf	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\n\r\n--XX--\r\n
+empty_body_direct	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\n--XX--\r\n
+empty_body_two	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\n--XX\r\nContent-Disposition: form-data; name="b"\r\n\r\n\r\n--XX--\r\n
+boundary_prefix_in_data	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nline\r\n--XXnot a boundary\r\nmore\r\n--XX--\r\n
+boundary_prefix_dash	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nx\r\n--XX-\r\n--XX--\r\n
+boundary_no_newline_in_data	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nabc--XX def\r\n--XX--\r\n
+data_ends_with_cr	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nabc\r\r\n--XX--\r\n
+data_with_crlf_end	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nabc\r\n\r\n--XX--\r\n
+lf_only	XX	--XX\nContent-Disposition: form-data; name="a"\n\nhello\n--XX\nContent-Disposition: form-data; name="b"\n\nworld\n--XX--\n
+lf_headers_crlf_first	XX	--XX\r\nContent-Disposition: form-data; name="a"\n\nhello\r\n--XX--\r\n
+transport_padding	XX	--XX  \t\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX \r\nContent-Disposition: form-data; name="b"\r\n\r\nx\r\n--XX--   \r\n
+final_only	XX	--XX--\r\n
+final_only_nonl	XX	--XX--
+final_padded	XX	--XX-- \t \r\n
+empty_input	XX	
+no_boundary	XX	just some text\r\nwithout a boundary\r\n
+boundary_no_newline	XX	--XX
+trunc_in_headers	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n
+trunc_in_headers2	XX	--XX\r\nContent-Disposition: form-data; name="a"
+trunc_in_body	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello wor
+trunc_in_body_cr	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n
+trunc_in_delim	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--X
+trunc_after_delim	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX
+trunc_after_delim_nl	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX\r\n
+missing_final	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX\r\nContent-Disposition: form-data; name="b"\r\n\r\nworld
+garbage_after_delim	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX junk\r\n--XX--\r\n
+garbage_after_final	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX--junk\r\n
+final_then_more	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nhello\r\n--XX--\r\n--XX\r\nContent-Disposition: form-data; name="b"\r\n\r\nx\r\n--XX--\r\n
+folded_header	XX	--XX\r\nContent-Disposition: form-data;\r\n name="a"\r\nX-Long: one\r\n two\r\n\tthree\r\n\r\nv\r\n--XX--\r\n
+header_no_colon	XX	--XX\r\nContent-Disposition form-data\r\n\r\nv\r\n--XX--\r\n
+header_space_before_colon	XX	--XX\r\nContent-Disposition : form-data; name="a"\r\n\r\nv\r\n--XX--\r\n
+header_first_line_space	XX	--XX\r\n Content-Disposition: form-data; name="a"\r\n\r\nv\r\n--XX--\r\n
+header_ctl_in_value	XX	--XX\r\nX-A: a\x01b\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--XX--\r\n
+header_tab_value	XX	--XX\r\nContent-Disposition: form-data;\tname="a"\r\nX-B:\t\tx \t\r\n\r\nv\r\n--XX--\r\n
+header_empty_value	XX	--XX\r\nX-Empty:\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--XX--\r\n
+header_repeated	XX	--XX\r\nX-A: 1\r\nx-a: 2\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--XX--\r\n
+header_case	XX	--XX\r\ncontent-disposition: form-data; name="a"\r\nCONTENT-TYPE: text/plain\r\n\r\nv\r\n--XX--\r\n
+no_headers	XX	--XX\r\n\r\nbody\r\n--XX--\r\n
+no_disposition	XX	--XX\r\nContent-Type: text/plain\r\n\r\nbody\r\n--XX--\r\n
+attachment	XX	--XX\r\nContent-Disposition: attachment; filename="x.txt"\r\n\r\nbody\r\n--XX--\r\n
+name_unquoted	XX	--XX\r\nContent-Disposition: form-data; name=abc\r\n\r\nbody\r\n--XX--\r\n
+name_escaped	XX	--XX\r\nContent-Disposition: form-data; name="a\\"b\\\\c"; filename="d\\"e.txt"\r\n\r\nbody\r\n--XX--\r\n
+name_unicode	XX	--XX\r\nContent-Disposition: form-data; name="caf\xc3\xa9"; filename="\xe2\x82\xac.txt"\r\n\r\nbody\r\n--XX--\r\n
+filename_star	XX	--XX\r\nContent-Disposition: form-data; name="a"; filename*=utf-8''caf%C3%A9.txt\r\n\r\nbody\r\n--XX--\r\n
+filename_path	XX	--XX\r\nContent-Disposition: form-data; name="a"; filename="/etc/passwd"\r\n\r\nbody\r\n--XX--\r\n
+dup_params	XX	--XX\r\nContent-Disposition: form-data; name="a"; name="b"\r\n\r\nbody\r\n--XX--\r\n
+bad_disposition	XX	--XX\r\nContent-Disposition: form-data; name\r\n\r\nbody\r\n--XX--\r\n
+boundary_punct	a'b(c)+_,-./:=?z	--a'b(c)+_,-./:=?z\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--a'b(c)+_,-./:=?z--\r\n
+boundary_dash	--	----\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n------\r\n
+boundary_long	0123456789012345678901234567890123456789012345678901234567890123456789	--0123456789012345678901234567890123456789012345678901234567890123456789\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--0123456789012345678901234567890123456789012345678901234567890123456789--\r\n
+boundary_one	b	--b\r\nContent-Disposition: form-data; name="a"\r\n\r\nvb\r\n--bb\r\n--b--\r\n
+many_parts	P	--P\r\nContent-Disposition: form-data; name="a1"\r\n\r\n1\r\n--P\r\nContent-Disposition: form-data; name="a2"\r\n\r\n2\r\n--P\r\nContent-Disposition: form-data; name="a3"\r\n\r\n3\r\n--P\r\nContent-Disposition: form-data; name="a4"\r\n\r\n4\r\n--P\r\nContent-Disposition: form-data; name="a5"\r\n\r\n5\r\n--P--\r\n
+nested_like	XX	--XX\r\nContent-Disposition: form-data; name="m"\r\nContent-Type: multipart/mixed; boundary=YY\r\n\r\n--YY\r\nContent-Disposition: file; filename="a.txt"\r\n\r\nxx\r\n--YY--\r\n\r\n--XX--\r\n
+preamble_boundary_prefix	XX	--XXnot\r\n--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--XX--\r\n
+preamble_no_final_nl	XX	x\r\n--XX\r\n\r\nv\r\n--XX--
+final_boundary_in_preamble	XX	--XX--\r\n--XX\r\n\r\nv\r\n--XX--\r\n
+cr_only_line_ends	XX	--XX\rContent-Disposition: form-data; name="a"\r\r\rv\r--XX--\r
+crlf_in_data_many	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\n\r\n\r\n\r\n--XX--\r\n
+dashes_in_data	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\n--\r\n---\r\n----\r\n--XX--\r\n
+data_starts_with_boundary	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\n--XXnot\r\n--XX--\r\n
+data_starts_with_dash_boundary_dash	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\n\r\n--XX-x\r\n--XX--\r\n
+qp_header	XX	--XX\r\nContent-Disposition: form-data; name="a"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nh=C3=A9llo\r\n--XX--\r\n

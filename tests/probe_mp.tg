@@ -1,0 +1,18 @@
+from tigr_http.multipart import MultipartParser, MultipartLimits, MultipartEvent, MultipartWriter, MultipartPart, MP_NEED_DATA, MP_PART, MP_DATA, MP_PART_END, MP_DONE, MP_ERROR, boundary_of, parse_form, FormResult
+from tigr_http._bytes import utf8, decode_all
+
+body: list[int] = utf8("preamble\r\n--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\nline1\r\n--XXnot\r\nline2\r\n--XX--\r\nepilogue")
+print(boundary_of("multipart/form-data; boundary=XX"))
+r: FormResult = parse_form(body, "XX", MultipartLimits(), 1000000)
+print(r.ok, r.error, len(r.parts))
+for p in r.parts:
+    print(p.name, p.filename, p.content_type, decode_all(p.data))
+w: MultipartWriter = MultipartWriter("BB")
+out: list[int] = w.form_field("a", utf8("v"))
+for b in w.form_file_head("f", "x\"y.txt", "text/plain"):
+    out.append(b)
+for b in utf8("data"):
+    out.append(b)
+for b in w.finish():
+    out.append(b)
+print(decode_all(out))

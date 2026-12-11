@@ -1,0 +1,115 @@
+"""Golden test of tigr_http.serve against Go net/http.ServeContent (tests/golden/serve)."""
+
+import fs
+import sys
+from tigr_http.httpdate import format_http_date, parse_http_date
+from tigr_http.serve import ContentInfo, plan_content, ServePlan, BodyCursor, SEG_LITERAL, SEG_CONTENT
+from tigr_http.message import Request
+
+HEXD: str = "0123456789abcdef"
+failures: int = 0
+checks: int = 0
+
+
+def hex_of(data: list[int]) -> str:
+    out: list[str] = []
+    for b in data:
+        out.append(HEXD[b >> 4] + HEXD[b & 15])
+    return "".join(out)
+
+
+def check(ok: bool, name: str) -> None:
+    global failures
+    global checks
+    checks += 1
+    if not ok:
+        failures += 1
+        print("FAIL " + name)
+
+
+def body_of(plan: ServePlan, size: int) -> list[int]:
+    out: list[int] = []
+    cur: BodyCursor = BodyCursor()
+    k: int = cur.advance(plan, 700)
+    while k != 0:
+        if k == SEG_LITERAL:
+            for b in cur.data:
+                out.append(b)
+        else:
+            j: int = 0
+            while j < cur.count:
+                out.append((cur.offset + j) % 251)
+                j += 1
+        k = cur.advance(plan, 700)
+    return out
+
+
+def run() -> None:
+    base: str = "tests/golden/serve/"
+    cases_text: str = fs.read_text(base + "cases.tsv")
+    gold_text: str = fs.read_text(base + "go.tsv")
+    cases: list[str] = cases_text.split("\n")
+    golds: list[str] = gold_text.split("\n")
+    gold_by_id: dict[str, str] = {}
+    for g in golds:
+        if len(g) < 4:
+            continue
+        gp: list[str] = g.split("\t")
+        gold_by_id[gp[0]] = g
+    boundary: str = "B" * 60
+    for line in cases:
+        if len(line) < 4 or line.startswith("#"):
+            continue
+        p: list[str] = line.split("\t")
+        cid: str = p[0]
+        req: Request = Request(p[1], "/f")
+        if p[6] != "":
+            hs: list[str] = p[6].split("||")
+            for h in hs:
+                c: int = h.find(":")
+                req.headers.add(h[0:c], h[c + 1:])
+        size: int = int(p[2])
+        etag: str = p[4]
+        if etag == "-":
+            etag = ""
+        ctype: str = p[5]
+        if ctype == "-":
+            ctype = ""
+        info: ContentInfo = ContentInfo(size, int(p[3]), etag, ctype)
+        plan: ServePlan = plan_content(req, info, boundary)
+        body: list[int] = []
+        if plan.status == 200 or plan.status == 206:
+            body = body_of(plan, size)
+        else:
+            body = plan.body[0:len(plan.body)]
+        if plan.head_only:
+            body = []
+        if cid not in gold_by_id:
+            check(False, cid + " missing from go.tsv")
+            continue
+        gp2: list[str] = gold_by_id[cid].split("\t")
+        want_hex: str = ""
+        if len(gp2) > 3:
+            want_hex = gp2[3]
+        # Go's recorder gives a body even for HEAD? it does not: ServeContent skips it
+        check(int(gp2[1]) == plan.status, cid + " status " + str(plan.status) + " want " + gp2[1] + " (" + p[1] + " " + p[6] + ")")
+        names: list[str] = ["Content-Length", "Content-Range", "ETag", "Last-Modified", "Accept-Ranges"]
+        parts: list[str] = []
+        for nm in names:
+            v: str = plan.headers.get(nm)
+            if nm == "Content-Length" and (plan.status != 200 and plan.status != 206):
+                v = ""
+            if v != "":
+                parts.append(nm + "=" + v)
+        parts.append("Content-Type=" + plan.headers.get("Content-Type"))
+        got_h: str = "||".join(parts)
+        check(got_h == gp2[2], cid + " headers\n  got  " + got_h + "\n  want " + gp2[2] + "\n  req " + p[1] + " " + p[6])
+        check(hex_of(body) == want_hex, cid + " body")
+        if plan.status == 200 or plan.status == 206:
+            check(plan.send_size == len(body) or plan.head_only, cid + " send_size " + str(plan.send_size) + " body " + str(len(body)))
+    print("serve golden: " + str(checks) + " checks, " + str(failures) + " failures")
+    if failures > 0:
+        sys.exit(1)
+
+
+run()

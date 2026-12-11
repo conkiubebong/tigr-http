@@ -1,0 +1,20 @@
+from tigr_http.httpdate import format_http_date, parse_http_date
+from tigr_http.serve import ContentInfo, plan_content, ServePlan, BodyCursor, parse_range, ParsedRanges
+from tigr_http.message import Request
+
+print(format_http_date(784111777))
+print(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"))
+print(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"))
+print(parse_http_date("Sun Nov  6 08:49:37 1994"))
+print(parse_http_date("garbage"))
+req: Request = Request("GET", "/x")
+req.headers.add("Range", "bytes=0-4,10-14")
+info: ContentInfo = ContentInfo(100, 784111777, "\"abc\"", "text/plain")
+p: ServePlan = plan_content(req, info, "BOUND")
+print(p.status, p.send_size, len(p.seg_kind))
+print(p.headers.get("Content-Type"), p.headers.get("Content-Length"))
+c: BodyCursor = BodyCursor()
+k: int = c.advance(p, 1000)
+while k != 0:
+    print(k, c.offset, c.count, len(c.data))
+    k = c.advance(p, 1000)
