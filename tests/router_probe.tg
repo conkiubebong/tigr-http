@@ -1,0 +1,115 @@
+import sys
+from tigr_http.router import RouteMatch, Router
+from tigr_http.wire import HttpResponse, parse_request, serialize_response
+
+
+def routes_and_methods(router: Router) -> int:
+    """Verify path specificity, method fallback and method rejection."""
+    if not router.add("GET", "/users/{id}", 1) or not router.add("POST", "/users/{id}", 2):
+        return 1
+    if not router.add("GET", "/users/me", 3) or not router.add("GET", "/users/{*rest}", 4):
+        return 2
+    if not router.add("HEAD", "/users/me", 5):
+        return 3
+    if router.add("GET", "/users/{id}", 7) or router.add("PATCH", "/users/{name}", 7):
+        return 4
+    if router.add("GET", "/{*rest}/later", 8) or router.add("GET", "/{id}/{id}", 8):
+        return 5
+    result: RouteMatch = router.resolve("GET", "/users/me")
+    if result.handler_id != 3 or len(result.params) != 0:
+        return 6
+    result = router.resolve("HEAD", "/users/me")
+    if result.handler_id != 5:
+        return 7
+    result = router.resolve("HEAD", "/users/lan%20anh")
+    if result.handler_id != 1 or result.params["id"] != "lan%20anh":
+        return 8
+    result = router.resolve("POST", "/users/me")
+    if result.status != 405 or result.allow != "GET, HEAD":
+        return 9
+    result = router.resolve("DELETE", "/users/42")
+    if result.status != 405 or result.allow != "GET, POST, HEAD":
+        return 10
+    result = router.resolve("GET", "/users/team/frontend")
+    if result.handler_id != 4 or result.params["rest"] != "team/frontend":
+        return 11
+    if router.resolve("GET", "/users/").status != 404 or router.resolve("GET", "/users/42?q=1").status != 400:
+        return 12
+    return 0
+
+
+def mount_groups(router: Router) -> int:
+    """Verify nested prefixes and that a rejected group mount is atomic."""
+    group: Router = Router()
+    if not group.add("GET", "/", 10) or not group.add("POST", "/job/{id}", 11):
+        return 13
+    if not router.mount("/v1", group):
+        return 14
+    if router.resolve("GET", "/v1/").handler_id != 10 or router.resolve("POST", "/v1/job/current").handler_id != 11:
+        return 15
+    if router.resolve("GET", "/v1").status != 404 or router.mount("/bad/{name}", group):
+        return 16
+    if not router.add("POST", "/v2/job/{id}", 20):
+        return 17
+    if router.mount("/v2", group) or router.resolve("GET", "/v2/").status != 404:
+        return 18
+    return 0
+
+
+def fixed_route_precedence() -> int:
+    """Check an exact path against parameter routes and explicit HEAD."""
+    router: Router = Router()
+    if not router.add("POST", "/api/{id}", 1):
+        return 21
+    if not router.add("DELETE", "/api/status", 2):
+        return 22
+    if not router.add("GET", "/api/status", 3):
+        return 23
+    result: RouteMatch = router.resolve("POST", "/api/status")
+    if result.status != 405 or result.allow != "DELETE, GET, HEAD":
+        return 24
+    result = router.resolve("HEAD", "/api/status")
+    if result.handler_id != 3 or len(result.params) != 0:
+        return 25
+    if not router.add("HEAD", "/api/status", 4):
+        return 26
+    result = router.resolve("HEAD", "/api/status")
+    if result.handler_id != 4:
+        return 27
+    result = router.resolve("PUT", "/api/status")
+    if result.allow != "DELETE, GET, HEAD":
+        return 28
+    result = router.resolve("POST", "/api/42")
+    if result.handler_id != 1 or result.params["id"] != "42":
+        return 29
+    return 0
+
+
+def main() -> int:
+    """Run route selection tests and return 42 on success."""
+    router: Router = Router()
+    result: int = routes_and_methods(router)
+    if result != 0:
+        return result
+    result = mount_groups(router)
+    if result != 0:
+        return result
+    result = fixed_route_precedence()
+    if result != 0:
+        return result
+    request = parse_request("POST /v1/items HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc")
+    if request.method != "POST" or request.target != "/v1/items" or request.body != "abc":
+        return 30
+    if parse_request("GET / HTTP/1.1\r\nX-Test: a\r\n\r\nbody").method != "":
+        return 31
+    response_headers: dict[str, str] = {"content-type": "text/plain"}
+    response = HttpResponse(200, "OK", response_headers, "hello")
+    wire: str = serialize_response(response)
+    if "content-length: 5\r\n" not in wire or not wire.endswith("\r\nhello"):
+        return 32
+    print("HTTP router and wire checks passed")
+    return 42
+
+
+sys.exit(main())
+

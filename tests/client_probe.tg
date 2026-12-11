@@ -1,0 +1,9 @@
+from tigr_http.transport import request_once
+from tigr_http.wire import HttpResponse, build_request
+
+
+request: str = build_request("GET", "/health", "127.0.0.1", {}, "")
+assert request != ""
+assert request_once("127.0.0.1", 48771, request, 4).status == 0
+print("tigr-http client API probe passed")
+

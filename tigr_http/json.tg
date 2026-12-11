@@ -1,0 +1,108 @@
+"""Bounded JSON token helpers for HTTP responses.
+
+The API follows the small, allocation-conscious part of Rust serde_json and
+Go encoding/json needed by route handlers: callers encode scalar tokens and
+then compose arrays or objects. It never evaluates arbitrary code, accepts
+duplicate object keys, or grows past the caller's byte budget.
+"""
+
+
+class JsonField:
+    """One object member containing an already encoded JSON value."""
+
+    name: str
+    value: str
+
+    def __init__(self, name: str, value: str) -> None:
+        self.name = name
+        self.value = value
+
+
+def json_string(value: str, max_bytes: int = 1048576) -> str:
+    """Return a JSON string or an empty string when the budget is exceeded."""
+    result: str = '"'
+    for char in value:
+        code: int = ord(char)
+        if char == '"':
+            result += '\\"'
+        elif char == "\\":
+            result += "\\\\"
+        elif char == "\b":
+            result += "\\b"
+        elif char == "\f":
+            result += "\\f"
+        elif char == "\n":
+            result += "\\n"
+        elif char == "\r":
+            result += "\\r"
+        elif char == "\t":
+            result += "\\t"
+        elif code < 32:
+            result += "\\u00" + _hex(code // 16) + _hex(code % 16)
+        else:
+            result += char
+        if len(result) > max_bytes:
+            return ""
+    result += '"'
+    if len(result) > max_bytes:
+        return ""
+    return result
+
+
+def json_int(value: int) -> str:
+    """Encode a signed integer JSON token."""
+    return str(value)
+
+
+def json_bool(value: bool) -> str:
+    """Encode a JSON boolean token."""
+    return "true" if value else "false"
+
+
+def json_null() -> str:
+    """Return the JSON null token."""
+    return "null"
+
+
+def json_array(values: list[str], max_bytes: int = 1048576) -> str:
+    """Compose pre-encoded JSON tokens into a bounded array."""
+    result: str = "["
+    for index in range(len(values)):
+        token: str = values[index]
+        if token == "":
+            return ""
+        if index > 0:
+            result += ","
+        result += token
+        if len(result) > max_bytes:
+            return ""
+    result += "]"
+    return result if len(result) <= max_bytes else ""
+
+
+def json_object(fields: list[JsonField], max_bytes: int = 1048576) -> str:
+    """Compose unique named fields into a bounded JSON object."""
+    result: str = "{"
+    names: list[str] = []
+    for index in range(len(fields)):
+        field: JsonField = fields[index]
+        if field.name in names or field.value == "":
+            return ""
+        names.append(field.name)
+        key: str = json_string(field.name, max_bytes)
+        if key == "":
+            return ""
+        if index > 0:
+            result += ","
+        result += key + ":" + field.value
+        if len(result) > max_bytes:
+            return ""
+    result += "}"
+    return result if len(result) <= max_bytes else ""
+
+
+def _hex(value: int) -> str:
+    """Return one lower-case hexadecimal digit."""
+    digits: str = "0123456789abcdef"
+    return digits[value]
+

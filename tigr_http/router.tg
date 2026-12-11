@@ -1,0 +1,222 @@
+"""Method and path routing for native Tigr HTTP applications."""
+
+
+class RouteMatch:
+    """The routing outcome, handler ID, path parameters, and HTTP Allow value."""
+
+    status: int
+    handler_id: int
+    params: dict[str, str]
+    allow: str
+
+    def __init__(self, status: int, handler_id: int, params: dict[str, str], allow: str) -> None:
+        """Store the result. A negative handler ID means no handler was selected."""
+        self.status = status
+        self.handler_id = handler_id
+        self.params = params
+        self.allow = allow
+
+
+class _Route:
+    method: str
+    pattern: str
+    handler_id: int
+    parts: list[str]
+    rank: str
+    shape: str
+
+    def __init__(self, method: str, pattern: str, handler_id: int) -> None:
+        self.method = method
+        self.pattern = pattern
+        self.handler_id = handler_id
+        self.parts = pattern.split("/")
+        self.rank = ""
+        self.shape = ""
+        names: list[str] = []
+        if not _method_token(method) or not _path_only(pattern) or handler_id < 0:
+            return
+        for i in range(len(self.parts)):
+            part: str = self.parts[i]
+            kind: str = "2"
+            if part.startswith("{") and part.endswith("}"):
+                name: str = part[1:-1]
+                kind = "1"
+                if name.startswith("*"):
+                    if i != len(self.parts) - 1:
+                        self.rank = ""
+                        return
+                    name = name[1:]
+                    kind = "0"
+                if not _parameter_name(name) or name in names:
+                    self.rank = ""
+                    return
+                names.append(name)
+                self.parts[i] = name
+                self.shape += "/{" + kind + "}"
+            else:
+                if "{" in part or "}" in part:
+                    self.rank = ""
+                    return
+                self.shape += "/" + part
+            self.rank += kind
+
+    def matches(self, parts: list[str]) -> bool:
+        for i in range(len(self.parts)):
+            if i >= len(parts):
+                return False
+            kind: str = self.rank[i]
+            if kind == "0":
+                return parts[i] != "" or i + 1 < len(parts)
+            if kind == "1":
+                if parts[i] == "":
+                    return False
+            elif parts[i] != self.parts[i]:
+                return False
+        return len(self.parts) == len(parts)
+
+    def captures(self, parts: list[str]) -> dict[str, str]:
+        params: dict[str, str] = {}
+        for i in range(len(self.parts)):
+            kind: str = self.rank[i]
+            if kind == "1":
+                params[self.parts[i]] = parts[i]
+            elif kind == "0":
+                params[self.parts[i]] = "/".join(parts[i:])
+        return params
+
+
+def _method_token(method: str) -> bool:
+    token: str = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    if method == "":
+        return False
+    for char in method:
+        if char not in token:
+            return False
+    return True
+
+
+def _path_only(path: str) -> bool:
+    return path.startswith("/") and "?" not in path and "#" not in path and "\0" not in path
+
+
+def _parameter_name(name: str) -> bool:
+    if name == "":
+        return False
+    for char in name:
+        if char not in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_":
+            return False
+    return True
+
+
+def _conflicts(routes: list[_Route], candidate: _Route) -> bool:
+    for route in routes:
+        if route.shape == candidate.shape and (route.method == candidate.method or route.pattern != candidate.pattern):
+            return True
+    return False
+
+
+class Router:
+    """Register routes locally, then resolve request paths without opening a socket."""
+
+    routes: list[_Route]
+
+    fixed_handlers: dict[str, int]
+    fixed_methods: dict[str, str]
+
+    def __init__(self) -> None:
+        """Create an empty router."""
+        self.routes = []
+        self.fixed_handlers = {}
+        self.fixed_methods = {}
+
+    def _insert(self, route: _Route) -> None:
+        if "0" not in route.rank and "1" not in route.rank:
+            key: str = route.method + " " + route.pattern
+            self.fixed_handlers[key] = route.handler_id
+            if route.pattern in self.fixed_methods:
+                self.fixed_methods[route.pattern] += ", " + route.method
+            else:
+                self.fixed_methods[route.pattern] = route.method
+        self.routes.append(route)
+
+    def _resolve_fixed(self, method: str, path: str) -> RouteMatch:
+        params: dict[str, str] = {}
+        key: str = method + " " + path
+        if key in self.fixed_handlers:
+            return RouteMatch(200, self.fixed_handlers[key], params, "")
+        get_key: str = "GET " + path
+        if get_key in self.fixed_handlers:
+            if method == "HEAD":
+                return RouteMatch(200, self.fixed_handlers[get_key], params, "")
+            if "HEAD " + path not in self.fixed_handlers:
+                return RouteMatch(405, -1, params, self.fixed_methods[path] + ", HEAD")
+        return RouteMatch(405, -1, params, self.fixed_methods[path])
+
+    def add(self, method: str, pattern: str, handler_id: int) -> bool:
+        """Register a route and return false for an invalid or conflicting pattern."""
+        route: _Route = _Route(method, pattern, handler_id)
+        if route.rank == "" or _conflicts(self.routes, route):
+            return False
+        self._insert(route)
+        return True
+
+    def mount(self, prefix: str, child: Router) -> bool:
+        """Copy a route group beneath a literal prefix. A failed mount changes nothing."""
+        if not _path_only(prefix) or prefix == "/" or prefix.endswith("/") or "{" in prefix or "}" in prefix:
+            return False
+        staged: list[_Route] = []
+        for route in child.routes:
+            mounted: _Route = _Route(route.method, prefix + route.pattern, route.handler_id)
+            if mounted.rank == "" or _conflicts(self.routes, mounted):
+                return False
+            staged.append(mounted)
+        for mounted in staged:
+            self._insert(mounted)
+        return True
+
+    def resolve(self, method: str, path: str) -> RouteMatch:
+        """Select the best path before checking its HTTP method.
+
+        Pass the path without its query string. Captures are returned as they occur
+        in the path, including percent escapes. HEAD falls back to GET when needed.
+        """
+        if not _method_token(method) or not _path_only(path):
+            invalid: dict[str, str] = {}
+            return RouteMatch(400, -1, invalid, "")
+        if path in self.fixed_methods:
+            return self._resolve_fixed(method, path)
+        params: dict[str, str] = {}
+        parts: list[str] = path.split("/")
+        rank: str = ""
+        selected: int = -1
+        get: int = -1
+        head: int = -1
+        methods: list[str] = []
+        for i in range(len(self.routes)):
+            route: _Route = self.routes[i]
+            if route.rank < rank or not route.matches(parts):
+                continue
+            if route.rank > rank:
+                rank = route.rank
+                selected = -1
+                get = -1
+                head = -1
+                methods = []
+            methods.append(route.method)
+            if route.method == method:
+                selected = i
+            if route.method == "GET":
+                get = i
+            elif route.method == "HEAD":
+                head = i
+        if rank == "":
+            return RouteMatch(404, -1, params, "")
+        if get >= 0 and head < 0:
+            methods.append("HEAD")
+        if selected < 0 and method == "HEAD":
+            selected = get
+        if selected < 0:
+            return RouteMatch(405, -1, params, ", ".join(methods))
+        route = self.routes[selected]
+        return RouteMatch(200, route.handler_id, route.captures(parts), "")
+

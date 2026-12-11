@@ -1,0 +1,75 @@
+import sys
+import net
+from tigr_http.router import Router
+from tigr_http.wire import HttpResponse, parse_response
+from tigr_http.transport import receive_request, send_response, serve_once, serve_routed_once, serve_routed_n
+
+
+def main() -> int:
+    listener: int = net.tcp_listen("127.0.0.1", 48761)
+    client: int = net.tcp_connect("127.0.0.1", 48761)
+    server: int = net.tcp_accept(listener)
+    sent: int = net.send(client, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    if sent <= 0:
+        return 1
+    inbound = receive_request(server, 4096)
+    if inbound.method != "GET" or inbound.target != "/health":
+        return 2
+    headers: dict[str, str] = {"content-type": "text/plain"}
+    if send_response(server, HttpResponse(200, "OK", headers, "ok")) <= 0:
+        return 3
+    outbound = parse_response(net.recv(client, 4096))
+    if outbound.status != 200 or outbound.body != "ok":
+        return 4
+    net.close(client)
+    net.close(server)
+    net.close(listener)
+    listener2: int = net.tcp_listen("127.0.0.1", 48762)
+    client2: int = net.tcp_connect("127.0.0.1", 48762)
+    if net.send(client2, "GET /once HTTP/1.1\r\nHost: localhost\r\n\r\n") <= 0:
+        return 5
+    response2 = HttpResponse(204, "NoContent", headers, "")
+    if serve_once(listener2, response2, 4096) <= 0:
+        return 6
+    outbound2 = parse_response(net.recv(client2, 4096))
+    if outbound2.status != 204:
+        return 7
+    net.close(client2)
+    net.close(listener2)
+    router: Router = Router()
+    if not router.add("GET", "/health", 7):
+        return 8
+    listener3: int = net.tcp_listen("127.0.0.1", 48764)
+    client3: int = net.tcp_connect("127.0.0.1", 48764)
+    if net.send(client3, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n") <= 0:
+        return 9
+    responses: dict[int, HttpResponse] = {7: HttpResponse(200, "OK", headers, "routed")}
+    if serve_routed_once(listener3, router, responses, 4096) <= 0:
+        return 10
+    routed = parse_response(net.recv(client3, 4096))
+    if routed.status != 200 or routed.body != "routed":
+        return 11
+    net.close(client3)
+    net.close(listener3)
+    listener4: int = net.tcp_listen("127.0.0.1", 48765)
+    client4a: int = net.tcp_connect("127.0.0.1", 48765)
+    client4b: int = net.tcp_connect("127.0.0.1", 48765)
+    if net.send(client4a, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n") <= 0:
+        return 12
+    if net.send(client4b, "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n") <= 0:
+        return 13
+    if serve_routed_n(listener4, router, responses, 2, 4096) != 2:
+        return 14
+    routed_a = parse_response(net.recv(client4a, 4096))
+    routed_b = parse_response(net.recv(client4b, 4096))
+    if routed_a.status != 200 or routed_a.body != "routed" or routed_b.status != 404:
+        return 15
+    net.close(client4a)
+    net.close(client4b)
+    net.close(listener4)
+    print("HTTP loopback transport checks passed")
+    return 0
+
+
+sys.exit(main())
+

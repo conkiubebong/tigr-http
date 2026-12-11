@@ -1,0 +1,123 @@
+"""HTTP/1 transport adapters over Tigr's native TCP module.
+
+The caller owns listen/connect/accept and chooses concurrency. These helpers
+only receive one bounded request or send one validated response, keeping the
+wire parser independent from socket lifecycle.
+"""
+
+import net
+from tigr_http.router import Router
+from tigr_http.wire import HttpRequest, HttpResponse, parse_request, parse_response, serialize_response
+
+
+def receive_request(sock: int, max_bytes: int = 1048576) -> HttpRequest:
+    """Read one request from a connected socket; empty method means invalid."""
+    if max_bytes < 1:
+        return parse_request("", max_bytes)
+    return parse_request(net.recv(sock, max_bytes), max_bytes)
+
+
+def send_response(sock: int, response: HttpResponse, max_bytes: int = 1048576) -> int:
+    """Serialize and send one response; return bytes sent or -1 on validation error."""
+    wire: str = serialize_response(response, max_bytes)
+    if wire == "":
+        return -1
+    return net.send(sock, wire)
+
+
+def request_once(host: str, port: int, request: str, max_bytes: int = 1048576) -> HttpResponse:
+    """Send one bounded HTTP request and parse one response.
+
+    The connection is caller-independent and is closed after the response is
+    read. Native connect/send failures follow the `net` module's error policy
+    and may raise; callers choose their retry/timeout policy. This is
+    deliberately a one-request lifecycle; pooling, redirects, TLS and
+    concurrency remain application-level decisions.
+    """
+    if request == "" or len(request) > max_bytes or max_bytes < 1:
+        return HttpResponse(0, "", {}, "")
+    sock: int = net.tcp_connect(host, port)
+    if sock < 0:
+        return HttpResponse(0, "", {}, "")
+    sent: int = net.send(sock, request)
+    if sent < 0:
+        net.close(sock)
+        return HttpResponse(0, "", {}, "")
+    raw: str = net.recv(sock, max_bytes)
+    net.close(sock)
+    return parse_response(raw, max_bytes)
+
+
+def serve_once(listener: int, response: HttpResponse, max_bytes: int = 1048576) -> int:
+    """Serve one bounded request, then close that client socket.
+
+    The listener remains owned by the caller. No background task or unbounded
+    loop is created; callers choose concurrency and cancellation explicitly.
+    """
+    client: int = net.tcp_accept(listener)
+    if client < 0:
+        return -1
+    inbound: HttpRequest = receive_request(client, max_bytes)
+    if inbound.method == "":
+        net.close(client)
+        return -1
+    sent: int = send_response(client, response, max_bytes)
+    net.close(client)
+    return sent
+
+
+def serve_routed_once(listener: int, router: Router, responses: dict[int, HttpResponse], max_bytes: int = 1048576) -> int:
+    """Route one request to a pre-built response table, then close the client."""
+    client: int = net.tcp_accept(listener)
+    if client < 0:
+        return -1
+    inbound: HttpRequest = receive_request(client, max_bytes)
+    if inbound.method == "":
+        net.close(client)
+        return -1
+    match = router.resolve(inbound.method, inbound.target)
+    response: HttpResponse
+    if match.status == 200 and match.handler_id in responses:
+        response = responses[match.handler_id]
+    elif match.status == 405:
+        response = HttpResponse(405, "MethodNotAllowed", {"allow": match.allow}, "")
+    else:
+        response = HttpResponse(404, "NotFound", {}, "")
+    sent: int = send_response(client, response, max_bytes)
+    net.close(client)
+    return sent
+
+
+def serve_routed_n(listener: int, router: Router, responses: dict[int, HttpResponse], max_requests: int, max_bytes: int = 1048576) -> int:
+    """Serve at most ``max_requests`` routed clients and return the count.
+
+    This is an explicit bounded loop for callers that already own a listener.
+    It is sequential so applications can place it behind their own scheduler
+    or worker pool without the library creating unbounded work.
+    """
+    if max_requests < 1:
+        return 0
+    served: int = 0
+    for _ in range(max_requests):
+        client: int = net.tcp_accept(listener)
+        if client < 0:
+            return -1
+        inbound: HttpRequest = receive_request(client, max_bytes)
+        if inbound.method == "":
+            net.close(client)
+            return -1
+        match = router.resolve(inbound.method, inbound.target)
+        response: HttpResponse
+        if match.status == 200 and match.handler_id in responses:
+            response = responses[match.handler_id]
+        elif match.status == 405:
+            response = HttpResponse(405, "MethodNotAllowed", {"allow": match.allow}, "")
+        else:
+            response = HttpResponse(404, "NotFound", {}, "")
+        sent: int = send_response(client, response, max_bytes)
+        net.close(client)
+        if sent < 0:
+            return -1
+        served += 1
+    return served
+

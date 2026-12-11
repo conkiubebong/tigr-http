@@ -1,0 +1,25 @@
+import sys
+from tigr_http.json import JsonField, json_array, json_bool, json_int, json_null, json_object, json_string
+
+
+def main() -> int:
+    title: str = json_string('a"b\n')
+    if title != '"a\\"b\\n"':
+        return 1
+    fields: list[JsonField] = [JsonField("title", title), JsonField("count", json_int(3)), JsonField("ok", json_bool(True)), JsonField("none", json_null())]
+    body: str = json_object(fields)
+    if body != '{"title":"a\\"b\\n","count":3,"ok":true,"none":null}':
+        return 2
+    items: str = json_array([json_int(1), json_string("two"), json_bool(False)])
+    if items != '[1,"two",false]':
+        return 3
+    if json_object([JsonField("x", "1"), JsonField("x", "2")]) != "":
+        return 4
+    if json_string("abcdef", 5) != "":
+        return 5
+    print("HTTP JSON checks passed")
+    return 0
+
+
+sys.exit(main())
+
